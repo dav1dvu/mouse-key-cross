@@ -4,11 +4,12 @@ mod imp {
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::mpsc::SyncSender;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
 
     use anyhow::{bail, Result};
-    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThreadId, SetPriorityClass, HIGH_PRIORITY_CLASS,
@@ -17,11 +18,10 @@ mod imp {
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-        MOUSEEVENTF_XUP, MOUSEINPUT, VK_CONTROL, VK_F12, VK_MENU,
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
@@ -30,12 +30,12 @@ mod imp {
         LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYUP,
         WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYUP,
-        WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYUP, WM_XBUTTONDOWN,
+        WM_XBUTTONUP,
     };
 
     use crate::protocol::{Edge, MouseButton, KEY_FLAG_EXTENDED, KEY_FLAG_UP};
-    use crate::state::ScreenRect;
+    use crate::state::{RescueHotkeyTracker, ScreenRect};
 
     /// Raw input event captured by Win32 low-level hooks on Host (Lap A).
     #[derive(Debug, Clone, Copy)]
@@ -51,13 +51,36 @@ mod imp {
     struct HookShared {
         tx: SyncSender<HookEvent>,
         remote_active: AtomicBool,
+        peer_online: AtomicBool,
         park_x: AtomicI32,
         park_y: AtomicI32,
         edge: Edge,
         screen: ScreenRect,
+        rescue: Mutex<RescueHotkeyTracker>,
     }
 
     static HOOK_SHARED: OnceLock<HookShared> = OnceLock::new();
+    static SHUTDOWN_FLAG: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+        SHUTDOWN_FLAG.store(true, Ordering::SeqCst);
+        // Give the main loop up to 250ms to send LeaveScreen & release keys cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        0
+    }
+
+    /// Registers a Win32 console close / Ctrl+C handler so closing the CMD window
+    /// triggers graceful cleanup (e.g. notifying Lap A to immediately reclaim cursor).
+    pub fn install_shutdown_handler() {
+        SHUTDOWN_FLAG.store(false, Ordering::SeqCst);
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
+        }
+    }
+
+    pub fn is_shutting_down() -> bool {
+        SHUTDOWN_FLAG.load(Ordering::Acquire)
+    }
 
     /// Guard that restores Windows multimedia timer resolution on Drop.
     pub struct HighPerfGuard;
@@ -106,6 +129,18 @@ mod imp {
         }
     }
 
+    /// Updates whether Lap B is currently reachable (prevents entering Remote mode when Lap B is offline).
+    pub fn set_peer_online(online: bool) {
+        if let Some(shared) = HOOK_SHARED.get() {
+            shared.peer_online.store(online, Ordering::Release);
+            if !online && shared.remote_active.swap(false, Ordering::AcqRel) {
+                if let Ok(mut guard) = shared.rescue.lock() {
+                    guard.reset();
+                }
+            }
+        }
+    }
+
     /// Switches hook swallowing state between Local (Lap A) and Remote (Lap B).
     pub fn set_remote_active(active: bool) {
         if let Some(shared) = HOOK_SHARED.get() {
@@ -117,6 +152,9 @@ mod imp {
                 set_cursor_pos(cx, cy);
             } else {
                 shared.remote_active.store(false, Ordering::Release);
+                if let Ok(mut guard) = shared.rescue.lock() {
+                    guard.reset();
+                }
             }
         }
     }
@@ -129,12 +167,7 @@ mod imp {
     }
 
     /// Runs the blocking Win32 hook message loop on the current thread.
-    /// Calls `on_ready(thread_id)` once hooks are installed so another thread can post `WM_QUIT`.
-    pub fn run_host_hooks<F>(
-        edge: Edge,
-        tx: SyncSender<HookEvent>,
-        on_ready: F,
-    ) -> Result<()>
+    pub fn run_host_hooks<F>(edge: Edge, tx: SyncSender<HookEvent>, on_ready: F) -> Result<()>
     where
         F: FnOnce(u32),
     {
@@ -143,10 +176,12 @@ mod imp {
         let _ = HOOK_SHARED.set(HookShared {
             tx,
             remote_active: AtomicBool::new(false),
+            peer_online: AtomicBool::new(true),
             park_x: AtomicI32::new(cx),
             park_y: AtomicI32::new(cy),
             edge,
             screen,
+            rescue: Mutex::new(RescueHotkeyTracker::new()),
         });
 
         unsafe {
@@ -200,14 +235,13 @@ mod imp {
         };
 
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
-        // Never intercept our own synthetic SetCursorPos / injected events.
         if (info.flags & LLMHF_INJECTED) != 0 {
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
         let msg = wparam as u32;
         if !shared.remote_active.load(Ordering::Acquire) {
-            if msg == WM_MOUSEMOVE {
+            if msg == WM_MOUSEMOVE && shared.peer_online.load(Ordering::Acquire) {
                 if let Some(pos_ratio) =
                     shared.screen.check_edge_hit(shared.edge, info.pt.x, info.pt.y)
                 {
@@ -330,16 +364,21 @@ mod imp {
 
         let msg = wparam as u32;
         let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        let vk = info.vkCode as u16;
 
-        // Emergency return hotkey: Ctrl + Alt + F12 immediately snaps back to Lap A.
-        if !is_up && info.vkCode as u16 == VK_F12 {
-            let ctrl_down = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
-            let alt_down = (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
-            if ctrl_down && alt_down && shared.remote_active.load(Ordering::Acquire) {
-                shared.remote_active.store(false, Ordering::Release);
-                let _ = shared.tx.try_send(HookEvent::EmergencyReturn);
-                return 1;
+        // Always update our own modifier tracker (never rely on GetAsyncKeyState while swallowing!).
+        let triggered_rescue = shared
+            .rescue
+            .lock()
+            .map(|mut tracker| tracker.on_key(vk, is_up))
+            .unwrap_or(false);
+
+        if triggered_rescue && shared.remote_active.swap(false, Ordering::AcqRel) {
+            if let Ok(mut tracker) = shared.rescue.lock() {
+                tracker.reset();
             }
+            let _ = shared.tx.try_send(HookEvent::EmergencyReturn);
+            return 1;
         }
 
         if !shared.remote_active.load(Ordering::Acquire) {
@@ -355,12 +394,11 @@ mod imp {
         }
 
         let _ = shared.tx.try_send(HookEvent::KeyEvent {
-            vk: info.vkCode as u16,
+            vk,
             scan: info.scanCode as u16,
             flags,
         });
 
-        // Swallow key on Lap A while controlling Lap B.
         1
     }
 

@@ -36,7 +36,8 @@ fn print_usage() {
     println!("  Lap A:  mouse-key-cross.exe host --peer 192.168.1.25   (ket noi thang IP Lap B)");
     println!();
     println!("PHIM TAT KHAN CAP (tren Lap A):");
-    println!("  Ctrl + Alt + F12 : Thu hoi chuot & ban phim ve Lap A ngay lap tuc");
+    println!("  Ctrl+Alt+F12 | Ctrl+Alt+Backspace | Pause : Thu hoi chuot & ban phim ve Lap A ngay lap tuc");
+    println!("  (Tu dong thu hoi sau 1.2s hoac ngay lap tuc neu Lap B tat/mat ket noi)");
 }
 
 fn parse_args() -> Result<Mode> {

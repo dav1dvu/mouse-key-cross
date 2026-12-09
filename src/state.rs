@@ -119,6 +119,80 @@ impl Deduplicator {
     }
 }
 
+/// Pure, testable tracker for physical modifier keys in the low-level keyboard hook.
+/// We MUST NOT rely on Win32 `GetAsyncKeyState` while swallowing keys, because Windows
+/// does not update its logical key state table when `WH_KEYBOARD_LL` returns 1.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RescueHotkeyTracker {
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
+}
+
+pub const VK_BACK: u16 = 0x08;
+pub const VK_PAUSE: u16 = 0x13;
+pub const VK_DELETE: u16 = 0x2E;
+pub const VK_F12: u16 = 0x7B;
+pub const VK_SCROLL: u16 = 0x91;
+pub const VK_LCONTROL: u16 = 0xA2;
+pub const VK_RCONTROL: u16 = 0xA3;
+pub const VK_LMENU: u16 = 0xA4;
+pub const VK_RMENU: u16 = 0xA5;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+
+impl RescueHotkeyTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Updates modifier state and returns `true` if a rescue hotkey was triggered:
+    /// - `Ctrl + Alt + F12`
+    /// - `Ctrl + Alt + Backspace`
+    /// - `Ctrl + Alt + Delete`
+    /// - `Pause` / `ScrollLock` (single-key failsafe)
+    pub fn on_key(&mut self, vk: u16, is_up: bool) -> bool {
+        let down = !is_up;
+        match vk {
+            VK_LCONTROL | VK_CONTROL => {
+                self.lctrl = down;
+                return false;
+            }
+            VK_RCONTROL => {
+                self.rctrl = down;
+                return false;
+            }
+            VK_LMENU | VK_MENU => {
+                self.lalt = down;
+                return false;
+            }
+            VK_RMENU => {
+                self.ralt = down;
+                return false;
+            }
+            _ => {}
+        }
+
+        if is_up {
+            return false;
+        }
+
+        let ctrl = self.lctrl || self.rctrl;
+        let alt = self.lalt || self.ralt;
+
+        match vk {
+            VK_F12 | VK_BACK | VK_DELETE if ctrl && alt => true,
+            VK_PAUSE | VK_SCROLL => true,
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,16 +212,13 @@ mod tests {
             height: 768,
         };
 
-        // Not at edge
         assert_eq!(host.check_edge_hit(Edge::Right, 1900, 540), None);
 
-        // At right edge, middle vertically
         let ratio = host
             .check_edge_hit(Edge::Right, 1919, 540)
             .expect("should hit right edge");
         assert!(ratio > 32000 && ratio < 33500);
 
-        // Enter client from its Left edge
         let (cx, cy) = client.entry_point(Edge::Left, ratio);
         assert_eq!(cx, 2);
         assert!((cy - 384).abs() <= 2);
@@ -168,5 +239,19 @@ mod tests {
         assert!(dedup.check_and_insert(10));
         assert!(!dedup.check_and_insert(10));
         assert!(dedup.check_and_insert(11));
+    }
+
+    #[test]
+    fn rescue_hotkey_works_even_when_keys_are_swallowed() {
+        let mut tracker = RescueHotkeyTracker::new();
+        assert!(!tracker.on_key(VK_LCONTROL, false));
+        assert!(!tracker.on_key(VK_LMENU, false));
+        assert!(tracker.on_key(VK_F12, false));
+        assert!(tracker.on_key(VK_BACK, false));
+        // Release Alt -> F12 alone should not trigger
+        assert!(!tracker.on_key(VK_LMENU, true));
+        assert!(!tracker.on_key(VK_F12, false));
+        // Pause key triggers immediately without modifiers
+        assert!(tracker.on_key(VK_PAUSE, false));
     }
 }

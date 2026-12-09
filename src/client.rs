@@ -11,10 +11,11 @@ use crate::protocol::{Edge, Packet, PACKET_SIZE};
 #[cfg(windows)]
 use crate::state::{is_newer_seq, Deduplicator};
 #[cfg(windows)]
-use crate::transport::ReliableQueue;
+use crate::transport::{list_lan_ipv4_interfaces, ReliableQueue};
 #[cfg(windows)]
 use crate::win32_input::{
-    get_cursor_pos, get_virtual_screen, set_cursor_pos, HighPerfGuard, InputInjector,
+    get_cursor_pos, get_virtual_screen, install_shutdown_handler, is_shutting_down, set_cursor_pos,
+    HighPerfGuard, InputInjector,
 };
 
 #[cfg(windows)]
@@ -26,6 +27,7 @@ pub struct ClientConfig {
 #[cfg(windows)]
 pub fn run_client(config: ClientConfig) -> Result<()> {
     let _perf = HighPerfGuard::enable();
+    install_shutdown_handler();
 
     let bind_addr = format!("0.0.0.0:{}", config.port);
     let sock = UdpSocket::bind(&bind_addr)
@@ -42,15 +44,28 @@ pub fn run_client(config: ClientConfig) -> Result<()> {
         .context("failed to spawn discovery responder thread")?;
 
     let screen = get_virtual_screen();
+    let ifaces = list_lan_ipv4_interfaces();
     println!(
         "[CLIENT - Lap B] Dang lang nghe tren UDP port {} (auto-discovery port {})",
         config.port, config.discovery_port
     );
+    if !ifaces.is_empty() {
+        for iface in &ifaces {
+            println!(
+                "[CLIENT - Lap B] IP Wi-Fi/LAN cua may nay: {} (broadcast {})",
+                iface.ip, iface.broadcast
+            );
+        }
+        println!(
+            "[CLIENT - Lap B] Neu Lap A khong tu tim thay, chay tren Lap A: mouse-key-cross.exe host --peer {}",
+            ifaces[0].ip
+        );
+    }
     println!(
         "[CLIENT - Lap B] Man hinh: {}x{} | San sang nhan chuot & ban phim tu Lap A!",
         screen.width, screen.height
     );
-    println!("[CLIENT - Lap B] Luu y: Neu Windows Firewall hoi, hay chon Allow (Private networks).");
+    println!("[CLIENT - Lap B] Luu y: Neu Wi-Fi la mang Public, can mo Windows Firewall (chay allow-firewall.bat bang quyen Admin).");
 
     let mut injector = InputInjector::new();
     let mut dedup = Deduplicator::new(128);
@@ -65,6 +80,24 @@ pub fn run_client(config: ClientConfig) -> Result<()> {
     let mut buf = [0u8; 64];
 
     loop {
+        if is_shutting_down() {
+            injector.release_all();
+            if let Some(dst) = host_addr {
+                // Burst LeaveScreen 3 times so Lap A reclaims control immediately before we exit.
+                let id = reliable_out.alloc_id();
+                let leave = Packet::LeaveScreen {
+                    id,
+                    pos_ratio: 32768,
+                }
+                .encode();
+                for _ in 0..3 {
+                    let _ = sock.send_to(&leave, dst);
+                }
+            }
+            println!("[CLIENT - Lap B] Dang tat an toan va tra chuot ve Lap A...");
+            break Ok(());
+        }
+
         match sock.recv_from(&mut buf) {
             Ok((n, src)) if n == PACKET_SIZE => {
                 if let Ok(pkt) = Packet::decode(&buf[..n]) {
@@ -198,7 +231,12 @@ fn discovery_responder_loop(data_port: u16, discovery_port: u16) {
         if let Ok((n, src)) = sock.recv_from(&mut buf) {
             if n == PACKET_SIZE {
                 if let Ok(Packet::DiscoverReq { reply_port }) = Packet::decode(&buf[..n]) {
-                    let target = SocketAddr::new(src.ip(), reply_port);
+                    let target = if reply_port != 0 {
+                        SocketAddr::new(src.ip(), reply_port)
+                    } else {
+                        src
+                    };
+                    println!("[DISCOVERY] Nhan yeu cau tim kiem tu {src} -> phan hoi ve {target}");
                     let _ = sock.send_to(&resp, target);
                 }
             }
