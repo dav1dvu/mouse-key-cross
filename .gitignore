@@ -1,0 +1,4 @@
+/target/
+/.agents/
+*.pdb
+*.log
