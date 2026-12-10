@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 
@@ -21,8 +21,9 @@ use crate::peer_hooks::{DeviceFilter, PeerHookController, PeerHookEvent};
 use crate::protocol::{Edge, Packet, PACKET_SIZE};
 use crate::state::Deduplicator;
 use crate::sync_channel::{
-    allocate_receive_path, read_sync_message, send_file_streamed, write_sync_message,
-    DeviceRoutingMsg, LayoutSyncMsg, SyncMessage,
+    allocate_receive_path, read_stream_header, read_sync_message_interruptible, send_file_streamed,
+    write_stream_header, write_sync_message, DeviceRoutingMsg, LayoutSyncMsg, StreamKind,
+    SyncMessage, FILE_ACK_BYTE,
 };
 use crate::topology::DesktopTopology;
 use crate::transport::{list_lan_ipv4_interfaces, ReliableQueue};
@@ -31,6 +32,60 @@ use crate::win32_input::{self, HighPerfGuard, InputInjector};
 const PING_INTERVAL: Duration = Duration::from_millis(250);
 const PEER_DEAD_TIMEOUT: Duration = Duration::from_millis(1200);
 const IDLE_INPUT_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineRole {
+    A,
+    B,
+}
+
+impl MachineRole {
+    pub fn peer(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+/// Deterministic, symmetric role assignment so both laptops always agree on
+/// which laptop is Machine A and which is Machine B — stable across reboots even if DHCP changes IPs.
+pub fn determine_local_role(
+    local_hostname: &str,
+    local_ip: Ipv4Addr,
+    peer_hostname: &str,
+    peer_ip: Ipv4Addr,
+) -> MachineRole {
+    let local_key = (local_hostname.to_ascii_lowercase(), local_ip);
+    let peer_key = (peer_hostname.to_ascii_lowercase(), peer_ip);
+    if local_key <= peer_key {
+        MachineRole::A
+    } else {
+        MachineRole::B
+    }
+}
+
+pub fn peer_offset_for_role(b_offset_from_a: (i32, i32), role: Option<MachineRole>) -> (i32, i32) {
+    match role {
+        Some(MachineRole::B) => (-b_offset_from_a.0, -b_offset_from_a.1),
+        _ => b_offset_from_a,
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn persist_layout_to_disk(b_offset_from_a: (i32, i32), peer_offset: (i32, i32), updated_at_ms: u64) {
+    let mut cfg = AppConfig::load();
+    cfg.b_offset_from_a = Some(b_offset_from_a);
+    cfg.peer_offset = peer_offset;
+    cfg.layout_updated_at_ms = updated_at_ms;
+    let _ = cfg.save();
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -60,10 +115,13 @@ pub struct TransferItem {
 #[derive(Debug, Clone)]
 pub struct SharedRuntimeState {
     pub status: ConnectionStatus,
+    pub local_role: Option<MachineRole>,
     pub local_ip: String,
     pub local_inventory: HostInventory,
     pub peer_inventory: Option<HostInventory>,
     pub topology: DesktopTopology,
+    pub b_offset_from_a: (i32, i32),
+    pub layout_updated_at_ms: u64,
     pub latency: Option<LatencyStats>,
     pub audio_mode: AudioRouteMode,
     pub clipboard_enabled: bool,
@@ -87,7 +145,7 @@ pub enum EngineCommand {
     StopPairing,
     Disconnect,
     UpdateTopology {
-        peer_offset: (i32, i32),
+        b_offset_from_a: (i32, i32),
     },
     UpdateLocalDeviceFilter {
         shared_mice: Option<Vec<String>>,
@@ -129,18 +187,22 @@ impl EngineHandle {
             height: 1080,
             is_primary: true,
         }];
+        let initial_b_offset = cfg.b_offset_from_a.unwrap_or(cfg.peer_offset);
         let topology = DesktopTopology::new(
             local_inventory.monitors.clone(),
             default_peer_monitors,
-            cfg.peer_offset,
+            initial_b_offset,
         );
 
         let initial_state = SharedRuntimeState {
             status: ConnectionStatus::Idle,
+            local_role: None,
             local_ip: primary_ip,
             local_inventory,
             peer_inventory: None,
             topology,
+            b_offset_from_a: initial_b_offset,
+            layout_updated_at_ms: cfg.layout_updated_at_ms,
             latency: None,
             audio_mode: AudioRouteMode::LocalOnly,
             clipboard_enabled: cfg.clipboard_sync_enabled,
@@ -274,10 +336,12 @@ fn run_engine_loop(
         }
     }
 
-    // Active TCP sync session channels
+    // Active TCP sync session channels (control + clipboard only; file transfers use isolated streams)
     let mut sync_tx: Option<Sender<SyncMessage>> = None;
     let mut sync_stop: Option<Arc<AtomicBool>> = None;
+    let mut sync_alive: Option<Arc<AtomicBool>> = None;
     let mut last_tcp_connect_attempt = Instant::now() - Duration::from_secs(10);
+    let mut connected_at: Option<Instant> = None;
 
     let mut mouse_seq: u32 = 0;
     let mut last_incoming_mouse_seq: u32 = 0;
@@ -295,22 +359,24 @@ fn run_engine_loop(
     let mut udp_buf = [0u8; 64];
     let mut disc_buf = [0u8; 64];
 
-    let start_sync_session = |stream: TcpStream,
-                              state: &Arc<Mutex<SharedRuntimeState>>,
-                              clip_guard: &Arc<ClipboardGuard>,
-                              hooks_topology_tx: Sender<SyncMessage>|
-     -> Option<(Sender<SyncMessage>, Arc<AtomicBool>)> {
+    let start_control_session = |stream: TcpStream,
+                                 state: &Arc<Mutex<SharedRuntimeState>>,
+                                 clip_guard: &Arc<ClipboardGuard>,
+                                 hooks_topology_tx: Sender<SyncMessage>|
+     -> Option<(Sender<SyncMessage>, Arc<AtomicBool>, Arc<AtomicBool>)> {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
         let reader_stream = stream.try_clone().ok()?;
         let mut writer_stream = stream;
         let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let (out_tx, out_rx) = mpsc::channel::<SyncMessage>();
 
         // Writer thread
         let stop_w = Arc::clone(&stop);
-        let state_w = Arc::clone(state);
+        let alive_w = Arc::clone(&alive);
         std::thread::Builder::new()
             .name("mkc-sync-tx".to_string())
             .spawn(move || {
@@ -325,21 +391,22 @@ fn run_engine_loop(
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                let _ = state_w;
+                stop_w.store(true, Ordering::Release);
+                alive_w.store(false, Ordering::Release);
             })
             .ok()?;
 
-        // Reader thread
+        // Reader thread (uses read_sync_message_interruptible so 200ms read timeouts NEVER desync frames)
         let stop_r = Arc::clone(&stop);
+        let alive_r = Arc::clone(&alive);
         let state_r = Arc::clone(state);
         let clip_r = Arc::clone(clip_guard);
         std::thread::Builder::new()
             .name("mkc-sync-rx".to_string())
             .spawn(move || {
                 let mut stream = reader_stream;
-                let mut open_files: HashMap<u64, (File, PathBuf, u64, u64)> = HashMap::new();
                 while !stop_r.load(Ordering::Acquire) {
-                    match read_sync_message(&mut stream) {
+                    match read_sync_message_interruptible(&mut stream, &stop_r) {
                         Ok(msg) => match msg {
                             SyncMessage::Inventory(inv) => {
                                 let _ = hooks_topology_tx.send(SyncMessage::Inventory(inv));
@@ -377,105 +444,49 @@ fn run_engine_loop(
                                     s.last_clipboard_note = format!("Image: {width}x{height} px");
                                 }
                             }
-                            SyncMessage::FileStart(meta) => {
-                                let download_dir = state_r
-                                    .lock()
-                                    .map(|s| s.download_dir.clone())
-                                    .unwrap_or_else(|_| crate::config::default_download_dir());
-                                if let Ok(path) =
-                                    allocate_receive_path(&download_dir, &meta.filename)
-                                {
-                                    if let Ok(file) = File::create(&path) {
-                                        if let Ok(mut s) = state_r.lock() {
-                                            s.transfers.insert(
-                                                0,
-                                                TransferItem {
-                                                    id: meta.transfer_id,
-                                                    filename: meta.filename.clone(),
-                                                    outgoing: false,
-                                                    transferred: 0,
-                                                    total: meta.total_bytes,
-                                                    completed: false,
-                                                    saved_path: Some(path.clone()),
-                                                    error: None,
-                                                },
-                                            );
-                                            s.transfers.truncate(20);
-                                        }
-                                        open_files.insert(
-                                            meta.transfer_id,
-                                            (file, path, 0, meta.total_bytes),
-                                        );
-                                    }
-                                }
-                            }
-                            SyncMessage::FileChunk { transfer_id, data } => {
-                                if let Some((file, _path, written, _total)) =
-                                    open_files.get_mut(&transfer_id)
-                                {
-                                    if file.write_all(&data).is_ok() {
-                                        *written += data.len() as u64;
-                                        let cur = *written;
-                                        if let Ok(mut s) = state_r.lock() {
-                                            if let Some(item) = s
-                                                .transfers
-                                                .iter_mut()
-                                                .find(|t| t.id == transfer_id && !t.outgoing)
-                                            {
-                                                item.transferred = cur;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            SyncMessage::FileComplete { transfer_id } => {
-                                if let Some((mut file, _path, written, _total)) =
-                                    open_files.remove(&transfer_id)
-                                {
-                                    let _ = file.flush();
-                                    if let Ok(mut s) = state_r.lock() {
-                                        if let Some(item) = s
-                                            .transfers
-                                            .iter_mut()
-                                            .find(|t| t.id == transfer_id && !t.outgoing)
-                                        {
-                                            item.transferred = written;
-                                            item.completed = true;
-                                        }
-                                    }
-                                }
-                            }
+                            SyncMessage::FileStart(_)
+                            | SyncMessage::FileChunk { .. }
+                            | SyncMessage::FileComplete { .. } => {}
                         },
-                        Err(err) => {
-                            if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                                if io_err.kind() == ErrorKind::WouldBlock
-                                    || io_err.kind() == ErrorKind::TimedOut
-                                {
-                                    continue;
-                                }
-                            }
+                        Err(_) => {
                             break;
                         }
                     }
                 }
+                stop_r.store(true, Ordering::Release);
+                alive_r.store(false, Ordering::Release);
             })
             .ok()?;
 
-        // Immediately send local inventory upon TCP connect
+        // Immediately send local inventory & saved canonical layout upon TCP connect
         if let Ok(s) = state.lock() {
             let _ = out_tx.send(SyncMessage::Inventory(s.local_inventory.clone()));
             let _ = out_tx.send(SyncMessage::LayoutUpdate(LayoutSyncMsg {
-                peer_offset: s.topology.peer_offset,
+                b_offset_from_a: s.b_offset_from_a,
+                updated_at_ms: s.layout_updated_at_ms,
             }));
         }
 
-        Some((out_tx, stop))
+        Some((out_tx, stop, alive))
     };
 
     let (inbound_ctrl_tx, inbound_ctrl_rx) = mpsc::channel::<SyncMessage>();
+    let (accepted_ctrl_tx, accepted_ctrl_rx) = mpsc::channel::<TcpStream>();
 
     loop {
         let mut did_work = false;
+
+        // Reap dead TCP control session so we auto-reconnect cleanly (fixes permanent clipboard loss)
+        if sync_alive
+            .as_ref()
+            .is_some_and(|alive| !alive.load(Ordering::Acquire))
+        {
+            sync_tx = None;
+            if let Some(stop) = sync_stop.take() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            sync_alive = None;
+        }
 
         // 1. Process UI / Tray commands
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -544,24 +555,35 @@ fn run_engine_loop(
                     if let Some(stop) = sync_stop.take() {
                         stop.store(true, Ordering::SeqCst);
                     }
+                    sync_alive = None;
+                    connected_at = None;
                     is_searching = false;
                     searching_deadline = None;
                     if let Ok(mut s) = state.lock() {
                         s.status = ConnectionStatus::Idle;
+                        s.local_role = None;
                         s.peer_inventory = None;
                         s.latency = None;
                         s.audio_mode = AudioRouteMode::LocalOnly;
                     }
                 }
-                EngineCommand::UpdateTopology { peer_offset } => {
-                    if let Ok(mut s) = state.lock() {
-                        s.topology.peer_offset = peer_offset;
+                EngineCommand::UpdateTopology { b_offset_from_a } => {
+                    let updated_at_ms = now_epoch_ms();
+                    let local_peer_offset = if let Ok(mut s) = state.lock() {
+                        s.b_offset_from_a = b_offset_from_a;
+                        s.layout_updated_at_ms = updated_at_ms;
+                        let po = peer_offset_for_role(b_offset_from_a, s.local_role);
+                        s.topology.peer_offset = po;
                         hooks.update_topology(s.topology.clone());
-                    }
+                        po
+                    } else {
+                        b_offset_from_a
+                    };
+                    persist_layout_to_disk(b_offset_from_a, local_peer_offset, updated_at_ms);
                     if let Some(ref tx) = sync_tx {
-                        // Peer sees the inverted offset!
                         let _ = tx.send(SyncMessage::LayoutUpdate(LayoutSyncMsg {
-                            peer_offset: (-peer_offset.0, -peer_offset.1),
+                            b_offset_from_a,
+                            updated_at_ms,
                         }));
                     }
                 }
@@ -759,6 +781,22 @@ fn run_engine_loop(
                 SyncMessage::Inventory(inv) => {
                     if let Ok(mut s) = state.lock() {
                         s.topology.peer_monitors = inv.monitors.clone();
+                        let my_ip = s
+                            .local_ip
+                            .parse::<Ipv4Addr>()
+                            .unwrap_or(Ipv4Addr::LOCALHOST);
+                        let peer_ip = match &s.status {
+                            ConnectionStatus::Connected { peer_ip, .. } => *peer_ip,
+                            _ => inv.ip.parse::<Ipv4Addr>().unwrap_or(Ipv4Addr::LOCALHOST),
+                        };
+                        let role = determine_local_role(
+                            &s.local_inventory.hostname,
+                            my_ip,
+                            &inv.hostname,
+                            peer_ip,
+                        );
+                        s.local_role = Some(role);
+                        s.topology.peer_offset = peer_offset_for_role(s.b_offset_from_a, s.local_role);
                         if let ConnectionStatus::Connected { ref mut peer_name, .. } = s.status {
                             *peer_name = inv.hostname.clone();
                         }
@@ -767,9 +805,33 @@ fn run_engine_loop(
                     }
                 }
                 SyncMessage::LayoutUpdate(l) => {
+                    let mut reply_newer: Option<LayoutSyncMsg> = None;
+                    let mut to_persist: Option<((i32, i32), (i32, i32), u64)> = None;
                     if let Ok(mut s) = state.lock() {
-                        s.topology.peer_offset = l.peer_offset;
-                        hooks.update_topology(s.topology.clone());
+                        let accept = l.updated_at_ms > s.layout_updated_at_ms
+                            || (l.updated_at_ms == s.layout_updated_at_ms
+                                && s.local_role == Some(MachineRole::B));
+                        if accept {
+                            s.b_offset_from_a = l.b_offset_from_a;
+                            s.layout_updated_at_ms = l.updated_at_ms;
+                            let po = peer_offset_for_role(s.b_offset_from_a, s.local_role);
+                            s.topology.peer_offset = po;
+                            hooks.update_topology(s.topology.clone());
+                            to_persist = Some((s.b_offset_from_a, po, s.layout_updated_at_ms));
+                        } else if s.layout_updated_at_ms > l.updated_at_ms {
+                            reply_newer = Some(LayoutSyncMsg {
+                                b_offset_from_a: s.b_offset_from_a,
+                                updated_at_ms: s.layout_updated_at_ms,
+                            });
+                        }
+                    }
+                    if let Some((b_off, po, ts)) = to_persist {
+                        persist_layout_to_disk(b_off, po, ts);
+                    }
+                    if let Some(msg_back) = reply_newer {
+                        if let Some(ref tx) = sync_tx {
+                            let _ = tx.send(SyncMessage::LayoutUpdate(msg_back));
+                        }
                     }
                 }
                 SyncMessage::DeviceRouting(r) => {
@@ -816,13 +878,17 @@ fn run_engine_loop(
 
         // 3. Outgoing local clipboard -> TCP sync
         while let Ok(payload) = clip_rx.try_recv() {
+            let mut send_failed = false;
             if let Some(ref tx) = sync_tx {
                 match payload {
                     ClipboardPayload::Text(t) => {
                         let snippet: String = t.chars().take(60).collect();
-                        let _ = tx.send(SyncMessage::ClipboardText(t));
-                        if let Ok(mut s) = state.lock() {
-                            s.last_clipboard_note = format!("Sent text: {snippet}");
+                        if tx.send(SyncMessage::ClipboardText(t)).is_ok() {
+                            if let Ok(mut s) = state.lock() {
+                                s.last_clipboard_note = format!("Sent text: {snippet}");
+                            }
+                        } else {
+                            send_failed = true;
                         }
                     }
                     ClipboardPayload::ImageDibZlib {
@@ -830,16 +896,29 @@ fn run_engine_loop(
                         width,
                         height,
                     } => {
-                        let _ = tx.send(SyncMessage::ClipboardImage {
-                            width,
-                            height,
-                            compressed_dib: compressed,
-                        });
-                        if let Ok(mut s) = state.lock() {
-                            s.last_clipboard_note = format!("Sent image: {width}x{height} px");
+                        if tx
+                            .send(SyncMessage::ClipboardImage {
+                                width,
+                                height,
+                                compressed_dib: compressed,
+                            })
+                            .is_ok()
+                        {
+                            if let Ok(mut s) = state.lock() {
+                                s.last_clipboard_note = format!("Sent image: {width}x{height} px");
+                            }
+                        } else {
+                            send_failed = true;
                         }
                     }
                 }
+            }
+            if send_failed {
+                sync_tx = None;
+                if let Some(stop) = sync_stop.take() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                sync_alive = None;
             }
         }
 
@@ -916,11 +995,24 @@ fn run_engine_loop(
                         let _ = disc_sock.send_to(&resp, reply_addr);
                         if peer_addr.is_none() && is_searching {
                             peer_addr = Some(SocketAddr::V4(SocketAddrV4::new(src_ip, cfg.data_port)));
+                            connected_at = Some(Instant::now());
                             is_searching = false;
                             searching_deadline = None;
                             last_peer_seen = Instant::now();
                             hooks.set_peer_online(true);
                             if let Ok(mut s) = state.lock() {
+                                let my_ip = s
+                                    .local_ip
+                                    .parse::<Ipv4Addr>()
+                                    .unwrap_or(Ipv4Addr::LOCALHOST);
+                                s.local_role = Some(if my_ip <= src_ip {
+                                    MachineRole::A
+                                } else {
+                                    MachineRole::B
+                                });
+                                s.topology.peer_offset =
+                                    peer_offset_for_role(s.b_offset_from_a, s.local_role);
+                                hooks.update_topology(s.topology.clone());
                                 s.status = ConnectionStatus::Connected {
                                     peer_ip: src_ip,
                                     peer_name: src_ip.to_string(),
@@ -937,11 +1029,24 @@ fn run_engine_loop(
                             data_port
                         };
                         peer_addr = Some(SocketAddr::V4(SocketAddrV4::new(src_ip, port)));
+                        connected_at = Some(Instant::now());
                         is_searching = false;
                         searching_deadline = None;
                         last_peer_seen = Instant::now();
                         hooks.set_peer_online(true);
                         if let Ok(mut s) = state.lock() {
+                            let my_ip = s
+                                .local_ip
+                                .parse::<Ipv4Addr>()
+                                .unwrap_or(Ipv4Addr::LOCALHOST);
+                            s.local_role = Some(if my_ip <= src_ip {
+                                MachineRole::A
+                            } else {
+                                MachineRole::B
+                            });
+                            s.topology.peer_offset =
+                                peer_offset_for_role(s.b_offset_from_a, s.local_role);
+                            hooks.update_topology(s.topology.clone());
                             s.status = ConnectionStatus::Connected {
                                 peer_ip: src_ip,
                                 peer_name: src_ip.to_string(),
@@ -954,41 +1059,72 @@ fn run_engine_loop(
         }
 
         // 6. Accept or initiate Cold-Path TCP Sync channel when paired
+        // Incoming connections are classified via 4-byte stream header (Control vs FileTransfer)
+        // so file transfers NEVER interfere with or break the Clipboard/Control TCP session!
         if let Some(ref listener) = tcp_listener {
-            while let Ok((stream, _addr)) = listener.accept() {
-                if sync_tx.is_none() {
-                    if let Some((tx, stop)) =
-                        start_sync_session(stream, &state, &clip_guard, inbound_ctrl_tx.clone())
-                    {
-                        sync_tx = Some(tx);
-                        sync_stop = Some(stop);
-                    }
-                } else {
-                    // Dedicated incoming file transfer connection!
-                    let state_f = Arc::clone(&state);
-                    let clip_f = Arc::clone(&clip_guard);
-                    let ctrl_f = inbound_ctrl_tx.clone();
-                    let _ = start_sync_session(stream, &state_f, &clip_f, ctrl_f);
-                }
+            while let Ok((mut stream, _addr)) = listener.accept() {
+                let state_a = Arc::clone(&state);
+                let ctrl_tx_a = accepted_ctrl_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("mkc-tcp-accept".to_string())
+                    .spawn(move || {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let stop = AtomicBool::new(false);
+                        match read_stream_header(&mut stream, &stop) {
+                            Ok(StreamKind::Control) => {
+                                let _ = ctrl_tx_a.send(stream);
+                            }
+                            Ok(StreamKind::FileTransfer) => {
+                                handle_incoming_file_stream(stream, state_a);
+                            }
+                            Err(_) => {}
+                        }
+                    });
+            }
+        }
+
+        while let Ok(stream) = accepted_ctrl_rx.try_recv() {
+            did_work = true;
+            if let Some(old_stop) = sync_stop.take() {
+                old_stop.store(true, Ordering::SeqCst);
+            }
+            sync_tx = None;
+            sync_alive = None;
+            if let Some((tx, stop, alive)) =
+                start_control_session(stream, &state, &clip_guard, inbound_ctrl_tx.clone())
+            {
+                sync_tx = Some(tx);
+                sync_stop = Some(stop);
+                sync_alive = Some(alive);
             }
         }
 
         if let Some(SocketAddr::V4(peer_v4)) = peer_addr {
             if sync_tx.is_none() && last_tcp_connect_attempt.elapsed() >= Duration::from_secs(1) {
-                last_tcp_connect_attempt = Instant::now();
                 let my_ip = local_ips.first().copied().unwrap_or(Ipv4Addr::LOCALHOST);
-                // Higher IP initiates TCP connect first (deterministic tie-break)
-                if my_ip >= *peer_v4.ip() {
+                let allow_fallback = connected_at
+                    .map(|t| t.elapsed() >= Duration::from_millis(2500))
+                    .unwrap_or(true);
+                // Higher IP initiates TCP connect immediately; lower IP acts as fallback after 2.5s
+                if my_ip >= *peer_v4.ip() || allow_fallback {
+                    last_tcp_connect_attempt = Instant::now();
                     let target = SocketAddr::V4(SocketAddrV4::new(*peer_v4.ip(), cfg.sync_port));
-                    if let Ok(stream) = TcpStream::connect_timeout(&target, Duration::from_millis(250)) {
-                        if let Some((tx, stop)) = start_sync_session(
-                            stream,
-                            &state,
-                            &clip_guard,
-                            inbound_ctrl_tx.clone(),
-                        ) {
-                            sync_tx = Some(tx);
-                            sync_stop = Some(stop);
+                    if let Ok(mut stream) =
+                        TcpStream::connect_timeout(&target, Duration::from_millis(400))
+                    {
+                        let _ = stream.set_nodelay(true);
+                        if write_stream_header(&mut stream, StreamKind::Control).is_ok() {
+                            if let Some((tx, stop, alive)) = start_control_session(
+                                stream,
+                                &state,
+                                &clip_guard,
+                                inbound_ctrl_tx.clone(),
+                            ) {
+                                sync_tx = Some(tx);
+                                sync_stop = Some(stop);
+                                sync_alive = Some(alive);
+                            }
                         }
                     }
                 }
@@ -1240,8 +1376,11 @@ fn run_engine_loop(
                 if let Some(stop) = sync_stop.take() {
                     stop.store(true, Ordering::SeqCst);
                 }
+                sync_alive = None;
+                connected_at = None;
                 if let Ok(mut s) = state.lock() {
                     s.status = ConnectionStatus::Idle;
+                    s.local_role = None;
                     s.peer_inventory = None;
                     s.latency = None;
                     s.audio_mode = AudioRouteMode::LocalOnly;
@@ -1270,5 +1409,218 @@ fn run_engine_loop(
                 std::thread::sleep(Duration::from_millis(15));
             }
         }
+    }
+}
+
+/// Handles a dedicated incoming TCP file transfer stream cleanly in isolation from
+/// the control/clipboard channel. Uses `read_sync_message_interruptible` so Wi-Fi jitter
+/// never desyncs chunks, and sends a 1-byte ACK on `FileComplete` before closing.
+fn handle_incoming_file_stream(mut stream: TcpStream, state: Arc<Mutex<SharedRuntimeState>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let stop = AtomicBool::new(false);
+    let mut open_files: HashMap<u64, (File, PathBuf, u64, u64)> = HashMap::new();
+
+    loop {
+        match read_sync_message_interruptible(&mut stream, &stop) {
+            Ok(SyncMessage::FileStart(meta)) => {
+                let download_dir = state
+                    .lock()
+                    .map(|s| s.download_dir.clone())
+                    .unwrap_or_else(|_| crate::config::default_download_dir());
+                match allocate_receive_path(&download_dir, &meta.filename)
+                    .and_then(|path| File::create(&path).map(|f| (f, path)).map_err(Into::into))
+                {
+                    Ok((file, path)) => {
+                        if let Ok(mut s) = state.lock() {
+                            s.transfers.insert(
+                                0,
+                                TransferItem {
+                                    id: meta.transfer_id,
+                                    filename: meta.filename.clone(),
+                                    outgoing: false,
+                                    transferred: 0,
+                                    total: meta.total_bytes,
+                                    completed: false,
+                                    saved_path: Some(path.clone()),
+                                    error: None,
+                                },
+                            );
+                            s.transfers.truncate(20);
+                        }
+                        open_files.insert(meta.transfer_id, (file, path, 0, meta.total_bytes));
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = state.lock() {
+                            s.transfers.insert(
+                                0,
+                                TransferItem {
+                                    id: meta.transfer_id,
+                                    filename: meta.filename,
+                                    outgoing: false,
+                                    transferred: 0,
+                                    total: meta.total_bytes,
+                                    completed: false,
+                                    saved_path: None,
+                                    error: Some(e.to_string()),
+                                },
+                            );
+                            s.transfers.truncate(20);
+                        }
+                        break;
+                    }
+                }
+            }
+            Ok(SyncMessage::FileChunk { transfer_id, data }) => {
+                if let Some((file, _path, written, _total)) = open_files.get_mut(&transfer_id) {
+                    if let Err(e) = file.write_all(&data) {
+                        if let Ok(mut s) = state.lock() {
+                            if let Some(item) = s
+                                .transfers
+                                .iter_mut()
+                                .find(|t| t.id == transfer_id && !t.outgoing)
+                            {
+                                item.error = Some(e.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    *written += data.len() as u64;
+                    let cur = *written;
+                    if let Ok(mut s) = state.lock() {
+                        if let Some(item) = s
+                            .transfers
+                            .iter_mut()
+                            .find(|t| t.id == transfer_id && !t.outgoing)
+                        {
+                            item.transferred = cur;
+                        }
+                    }
+                }
+            }
+            Ok(SyncMessage::FileComplete { transfer_id }) => {
+                if let Some((mut file, _path, written, _total)) = open_files.remove(&transfer_id) {
+                    let _ = file.flush();
+                    if let Ok(mut s) = state.lock() {
+                        if let Some(item) = s
+                            .transfers
+                            .iter_mut()
+                            .find(|t| t.id == transfer_id && !t.outgoing)
+                        {
+                            item.transferred = written;
+                            item.completed = true;
+                        }
+                    }
+                }
+                let _ = stream.write_all(&[FILE_ACK_BYTE]);
+                let _ = stream.flush();
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_role_assignment_is_symmetric_and_consistent() {
+        let ip_a = Ipv4Addr::new(192, 168, 0, 100);
+        let ip_b = Ipv4Addr::new(192, 168, 0, 105);
+
+        let role_lap1 = determine_local_role("ALPHA-LAP", ip_a, "BETA-LAP", ip_b);
+        let role_lap2 = determine_local_role("BETA-LAP", ip_b, "ALPHA-LAP", ip_a);
+        assert_eq!(role_lap1, MachineRole::A);
+        assert_eq!(role_lap2, MachineRole::B);
+        assert_eq!(role_lap1.peer(), role_lap2);
+
+        // Even if DHCP swaps IPs, hostname ordering keeps A and B identical!
+        let role_lap1_new_ip = determine_local_role("ALPHA-LAP", ip_b, "BETA-LAP", ip_a);
+        let role_lap2_new_ip = determine_local_role("BETA-LAP", ip_a, "ALPHA-LAP", ip_b);
+        assert_eq!(role_lap1_new_ip, MachineRole::A);
+        assert_eq!(role_lap2_new_ip, MachineRole::B);
+
+        // Canonical b_offset_from_a = (+1920, 0) means B is right of A -> A|B on both PCs
+        assert_eq!(peer_offset_for_role((1920, 0), Some(MachineRole::A)), (1920, 0));
+        assert_eq!(peer_offset_for_role((1920, 0), Some(MachineRole::B)), (-1920, 0));
+    }
+
+    #[test]
+    fn dedicated_tcp_file_transfer_completes_gracefully_with_ack() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mkc_test_xfer_{}",
+            now_epoch_ms()
+        ));
+        let src_dir = tmp_dir.join("src");
+        let dst_dir = tmp_dir.join("dst");
+        std::fs::create_dir_all(&src_dir).expect("mkdir src");
+        std::fs::create_dir_all(&dst_dir).expect("mkdir dst");
+
+        // 256 KB test payload (> 4 chunks of 64 KB)
+        let payload: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+        let src_path = src_dir.join("sample_video.bin");
+        std::fs::write(&src_path, &payload).expect("write src");
+
+        let dummy_inv = HostInventory {
+            hostname: "TEST-PC".to_string(),
+            ip: "127.0.0.1".to_string(),
+            monitors: Vec::new(),
+            mice: Vec::new(),
+            keyboards: Vec::new(),
+            speakers: Vec::new(),
+        };
+        let state = Arc::new(Mutex::new(SharedRuntimeState {
+            status: ConnectionStatus::Idle,
+            local_role: None,
+            local_ip: "127.0.0.1".to_string(),
+            local_inventory: dummy_inv,
+            peer_inventory: None,
+            topology: DesktopTopology::new(Vec::new(), Vec::new(), (1920, 0)),
+            b_offset_from_a: (1920, 0),
+            layout_updated_at_ms: 0,
+            latency: None,
+            audio_mode: AudioRouteMode::LocalOnly,
+            clipboard_enabled: true,
+            last_clipboard_note: String::new(),
+            transfers: Vec::new(),
+            download_dir: dst_dir.clone(),
+            peer_shared_mice: None,
+            peer_shared_keyboards: None,
+            local_shared_mice: None,
+            local_shared_keyboards: None,
+            status_message: String::new(),
+            minimize_to_tray_requested: false,
+        }));
+
+        let state_srv = Arc::clone(&state);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let stop = AtomicBool::new(false);
+            let kind = read_stream_header(&mut stream, &stop).expect("header");
+            assert_eq!(kind, StreamKind::FileTransfer);
+            handle_incoming_file_stream(stream, state_srv);
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let sent = send_file_streamed(&mut client, 7, &src_path, |_, _| {}).expect("send");
+        assert_eq!(sent, payload.len() as u64);
+
+        server.join().expect("join");
+        let saved = dst_dir.join("sample_video.bin");
+        let received = std::fs::read(&saved).expect("read saved");
+        assert_eq!(received, payload);
+
+        let s = state.lock().expect("lock");
+        assert_eq!(s.transfers.len(), 1);
+        assert!(s.transfers[0].completed);
+        assert!(s.transfers[0].error.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

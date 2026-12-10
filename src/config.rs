@@ -26,6 +26,12 @@ pub struct AppConfig {
     pub language: Language,
     pub autostart_with_windows: bool,
     pub peer_offset: (i32, i32),
+    /// Canonical offset of Machine B relative to Machine A (synced & saved on both PCs).
+    #[serde(default)]
+    pub b_offset_from_a: Option<(i32, i32)>,
+    /// Unix epoch milliseconds when the user last changed the display arrangement.
+    #[serde(default)]
+    pub layout_updated_at_ms: u64,
     pub download_dir: String,
     pub clipboard_sync_enabled: bool,
     pub manual_peer_ip: String,
@@ -45,6 +51,8 @@ impl Default for AppConfig {
             language: Language::Vi,
             autostart_with_windows: false,
             peer_offset: (1920, 0),
+            b_offset_from_a: None,
+            layout_updated_at_ms: 0,
             download_dir: default_download_dir().to_string_lossy().into_owned(),
             clipboard_sync_enabled: true,
             manual_peer_ip: String::new(),

@@ -10,7 +10,9 @@ use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, V
 
 use crate::audio::AudioRouteMode;
 use crate::config::{set_windows_autostart, AppConfig, Language};
-use crate::engine::{ConnectionStatus, EngineCommand, EngineHandle, SharedRuntimeState};
+use crate::engine::{
+    ConnectionStatus, EngineCommand, EngineHandle, MachineRole, SharedRuntimeState,
+};
 use crate::i18n::Strings;
 use crate::peer_hooks::{open_folder_in_explorer, pick_files_dialog};
 use crate::protocol::Edge;
@@ -350,6 +352,11 @@ impl MouseKeyCrossApp {
         if let Ok(mut ip) = self.manual_ip_shared.lock() {
             *ip = self.config.manual_peer_ip.clone();
         }
+        if let Ok(s) = self.engine.state.lock() {
+            self.config.b_offset_from_a = Some(s.b_offset_from_a);
+            self.config.peer_offset = s.topology.peer_offset;
+            self.config.layout_updated_at_ms = s.layout_updated_at_ms;
+        }
         let _ = self.config.save();
     }
 
@@ -555,23 +562,33 @@ impl MouseKeyCrossApp {
                 .spacing([18.0, 8.0])
                 .show(ui, |ui| {
                     ui.label(egui::RichText::new(tr.label_this_pc()).color(TEXT_SECONDARY));
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}  ({})",
-                            snap.local_inventory.hostname, snap.local_ip
-                        ))
-                        .font(FontId::monospace(13.0)),
-                    );
+                    ui.horizontal(|ui| {
+                        if let Some(role) = snap.local_role {
+                            role_pill(ui, role, tr);
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  ({})",
+                                snap.local_inventory.hostname, snap.local_ip
+                            ))
+                            .font(FontId::monospace(13.0)),
+                        );
+                    });
                     ui.end_row();
 
                     ui.label(egui::RichText::new(tr.label_peer_pc()).color(TEXT_SECONDARY));
                     match &snap.status {
                         ConnectionStatus::Connected { peer_ip, peer_name } => {
-                            ui.label(
-                                egui::RichText::new(format!("{peer_name}  ({peer_ip})"))
-                                    .font(FontId::monospace(13.0))
-                                    .color(PASTEL_GREEN_FG),
-                            );
+                            ui.horizontal(|ui| {
+                                if let Some(role) = snap.local_role {
+                                    role_pill(ui, role.peer(), tr);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{peer_name}  ({peer_ip})"))
+                                        .font(FontId::monospace(13.0))
+                                        .color(PASTEL_GREEN_FG),
+                                );
+                            });
                         }
                         ConnectionStatus::Searching {
                             started_at,
@@ -725,27 +742,81 @@ impl MouseKeyCrossApp {
             );
             ui.add_space(10.0);
 
-            // Quick presets + keyboard arrow nudge support
-            let mut new_offset: Option<(i32, i32)> = None;
+            // Build canonical A / B topology so BOTH laptops render the exact same left-to-right map!
+            let (a_monitors, b_monitors, a_name, b_name, local_is_b) =
+                match snap.local_role {
+                    Some(MachineRole::B) => {
+                        let peer_name = snap
+                            .peer_inventory
+                            .as_ref()
+                            .map(|p| p.hostname.as_str())
+                            .unwrap_or("PC A");
+                        (
+                            snap.topology.peer_monitors.clone(),
+                            snap.topology.local_monitors.clone(),
+                            peer_name.to_string(),
+                            format!("{} ({})", snap.local_inventory.hostname, tr.label_this_pc()),
+                            true,
+                        )
+                    }
+                    _ => {
+                        let peer_name = snap
+                            .peer_inventory
+                            .as_ref()
+                            .map(|p| p.hostname.as_str())
+                            .unwrap_or("PC B");
+                        (
+                            snap.topology.local_monitors.clone(),
+                            snap.topology.peer_monitors.clone(),
+                            format!("{} ({})", snap.local_inventory.hostname, tr.label_this_pc()),
+                            peer_name.to_string(),
+                            false,
+                        )
+                    }
+                };
+            let _ = local_is_b;
+            let canonical_topo =
+                DesktopTopology::new(a_monitors.clone(), b_monitors.clone(), snap.b_offset_from_a);
+
+            // Legend showing which laptop is A and which is B
+            ui.horizontal(|ui| {
+                role_pill(ui, MachineRole::A, tr);
+                ui.label(
+                    egui::RichText::new(&a_name)
+                        .font(FontId::monospace(11.5))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(12.0);
+                role_pill(ui, MachineRole::B, tr);
+                ui.label(
+                    egui::RichText::new(&b_name)
+                        .font(FontId::monospace(11.5))
+                        .color(PASTEL_BLUE_FG),
+                );
+            });
+            ui.add_space(8.0);
+
+            // Quick presets + keyboard arrow nudge support (all in canonical B-relative-to-A space)
+            let mut new_b_offset: Option<(i32, i32)> = None;
             ui.horizontal(|ui| {
                 if ui.button(tr.preset_right()).clicked() {
-                    new_offset = Some(snap.topology.preset_offset(Edge::Right));
+                    new_b_offset = Some(canonical_topo.preset_offset(Edge::Right));
                 }
                 if ui.button(tr.preset_left()).clicked() {
-                    new_offset = Some(snap.topology.preset_offset(Edge::Left));
+                    new_b_offset = Some(canonical_topo.preset_offset(Edge::Left));
                 }
                 if ui.button(tr.preset_top()).clicked() {
-                    new_offset = Some(snap.topology.preset_offset(Edge::Top));
+                    new_b_offset = Some(canonical_topo.preset_offset(Edge::Top));
                 }
                 if ui.button(tr.preset_bottom()).clicked() {
-                    new_offset = Some(snap.topology.preset_offset(Edge::Bottom));
+                    new_b_offset = Some(canonical_topo.preset_offset(Edge::Bottom));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!(
-                            "Offset: ({}, {}) px",
-                            snap.topology.peer_offset.0, snap.topology.peer_offset.1
+                            "B offset: ({}, {}) px",
+                            snap.b_offset_from_a.0, snap.b_offset_from_a.1
                         ))
                         .font(FontId::monospace(12.0))
                         .color(TEXT_SECONDARY),
@@ -760,7 +831,7 @@ impl MouseKeyCrossApp {
                 } else {
                     80
                 };
-                let (mut ox, mut oy) = snap.topology.peer_offset;
+                let (mut ox, mut oy) = snap.b_offset_from_a;
                 let mut nudged = false;
                 ctx.input(|i| {
                     if i.key_pressed(egui::Key::ArrowRight) {
@@ -781,30 +852,30 @@ impl MouseKeyCrossApp {
                     }
                 });
                 if nudged {
-                    new_offset = Some(snap.topology.snap_peer_offset(ox, oy));
+                    new_b_offset = Some(canonical_topo.snap_peer_offset(ox, oy));
                 }
             }
 
             ui.add_space(10.0);
 
-            // Interactive 2D Multi-Monitor Canvas
-            let canvas_size = Vec2::new(ui.available_width(), 310.0);
+            // Interactive 2D Multi-Monitor Canvas (Canonical A & B)
+            let canvas_size = Vec2::new(ui.available_width(), 300.0);
             let (rect, response) = ui.allocate_exact_size(canvas_size, Sense::click_and_drag());
             let painter = ui.painter_at(rect);
 
-            // Subtle dot grid canvas background
+            // Subtle canvas background
             painter.rect_filled(rect, Rounding::same(8.0), BG_CANVAS);
             painter.rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, BORDER_LIGHT));
 
             // Compute scale to fit both monitor clusters comfortably
-            let (lx1, ly1, lx2, ly2) = DesktopTopology::bounding_box(&snap.topology.local_monitors);
-            let (px1, py1, px2, py2) = DesktopTopology::bounding_box(&snap.topology.peer_monitors);
-            let (ox, oy) = snap.topology.peer_offset;
+            let (ax1, ay1, ax2, ay2) = DesktopTopology::bounding_box(&a_monitors);
+            let (bx1, by1, bx2, by2) = DesktopTopology::bounding_box(&b_monitors);
+            let (ox, oy) = snap.b_offset_from_a;
 
-            let min_x = lx1.min(px1 + ox) as f32;
-            let min_y = ly1.min(py1 + oy) as f32;
-            let max_x = lx2.max(px2 + ox) as f32;
-            let max_y = ly2.max(py2 + oy) as f32;
+            let min_x = ax1.min(bx1 + ox) as f32;
+            let min_y = ay1.min(by1 + oy) as f32;
+            let max_x = ax2.max(bx2 + ox) as f32;
+            let max_y = ay2.max(by2 + oy) as f32;
 
             let world_w = (max_x - min_x).max(2400.0) + 1200.0;
             let world_h = (max_y - min_y).max(1400.0) + 900.0;
@@ -821,8 +892,8 @@ impl MouseKeyCrossApp {
                 )
             };
 
-            // Draw Local A monitors (Charcoal border, pure white fill)
-            for m in &snap.topology.local_monitors {
+            // Draw Machine A monitors (Charcoal border, pure white fill)
+            for m in &a_monitors {
                 let r = Rect::from_min_max(
                     to_screen(m.left, m.top),
                     to_screen(m.right(), m.bottom()),
@@ -845,15 +916,15 @@ impl MouseKeyCrossApp {
                 );
             }
 
-            // Draw Peer B monitors (Pale Blue fill, crisp blue border — draggable!)
-            let mut peer_union: Option<Rect> = None;
-            for m in &snap.topology.peer_monitors {
+            // Draw Machine B monitors (Pale Blue fill, crisp blue border — draggable!)
+            let mut b_union: Option<Rect> = None;
+            for m in &b_monitors {
                 let p = m.translated(ox, oy);
                 let r = Rect::from_min_max(
                     to_screen(p.left, p.top),
                     to_screen(p.right(), p.bottom()),
                 );
-                peer_union = Some(match peer_union {
+                b_union = Some(match b_union {
                     Some(u) => u.union(r),
                     None => r,
                 });
@@ -875,10 +946,10 @@ impl MouseKeyCrossApp {
                 );
             }
 
-            // Handle dragging Peer B cluster
+            // Handle dragging Machine B cluster
             if response.drag_started() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    if peer_union.map_or(true, |u| u.expand(16.0).contains(pos)) {
+                    if b_union.map_or(true, |u| u.expand(16.0).contains(pos)) {
                         self.drag_peer_raw = Some((ox as f32, oy as f32));
                     }
                 }
@@ -888,22 +959,23 @@ impl MouseKeyCrossApp {
                     let delta = response.drag_delta();
                     *rx += delta.x / scale;
                     *ry += delta.y / scale;
-                    new_offset = Some(snap.topology.snap_peer_offset(*rx as i32, *ry as i32));
+                    new_b_offset = Some(canonical_topo.snap_peer_offset(*rx as i32, *ry as i32));
                 }
             }
             if response.drag_stopped() {
                 self.drag_peer_raw = None;
             }
 
-            if let Some(offset) = new_offset {
-                if offset != snap.topology.peer_offset {
-                    snap.topology.peer_offset = offset;
-                    self.config.peer_offset = offset;
-                    self.save_config_silent();
+            if let Some(b_offset) = new_b_offset {
+                if b_offset != snap.b_offset_from_a {
+                    snap.b_offset_from_a = b_offset;
+                    self.config.b_offset_from_a = Some(b_offset);
                     let _ = self
                         .engine
                         .cmd_tx
-                        .send(EngineCommand::UpdateTopology { peer_offset: offset });
+                        .send(EngineCommand::UpdateTopology {
+                            b_offset_from_a: b_offset,
+                        });
                 }
             }
         });
@@ -1357,6 +1429,18 @@ fn pill_tag(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
                     .color(fg),
             );
         });
+}
+
+fn role_pill(ui: &mut egui::Ui, role: MachineRole, tr: &Strings) {
+    match role {
+        MachineRole::A => pill_tag(
+            ui,
+            tr.role_badge_a(),
+            Color32::from_rgb(235, 234, 230),
+            TEXT_PRIMARY,
+        ),
+        MachineRole::B => pill_tag(ui, tr.role_badge_b(), PASTEL_BLUE_BG, PASTEL_BLUE_FG),
+    }
 }
 
 fn status_badge(ui: &mut egui::Ui, status: &ConnectionStatus, tr: &Strings) {

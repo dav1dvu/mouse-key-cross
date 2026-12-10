@@ -158,45 +158,59 @@ impl Strings {
         }
     }
 
+    pub fn role_badge_a(&self) -> &'static str {
+        match self.lang {
+            Language::Vi => "MÁY A",
+            Language::En => "PC A",
+        }
+    }
+
+    pub fn role_badge_b(&self) -> &'static str {
+        match self.lang {
+            Language::Vi => "MÁY B",
+            Language::En => "PC B",
+        }
+    }
+
     pub fn displays_title(&self) -> &'static str {
         match self.lang {
-            Language::Vi => "Sắp xếp vị trí màn hình (Kéo thả hoặc dùng phím mũi tên)",
-            Language::En => "Display Arrangement (Drag or use Arrow keys)",
+            Language::Vi => "Sắp xếp vị trí màn hình (Kéo thả Máy B hoặc dùng phím mũi tên)",
+            Language::En => "Display Arrangement (Drag PC B or use Arrow keys)",
         }
     }
 
     pub fn displays_hint(&self) -> &'static str {
         match self.lang {
-            Language::Vi => "Kéo cụm màn hình của máy kia đặt sát bất kỳ cạnh nào của máy này. Hỗ trợ nhiều màn hình và tự động bắt dính cạnh.",
-            Language::En => "Drag the paired laptop's display cluster next to any edge of this PC. Supports multi-monitor setups with magnetic edge snapping.",
+            Language::Vi => "Cả 2 máy đều hiển thị cùng một sơ đồ Máy A / Máy B. Kéo cụm màn hình Máy B đặt sát cạnh Máy A — bố cục được đồng bộ & tự động lưu cho lần mở sau.",
+            Language::En => "Both PCs show the exact same PC A / PC B map. Drag PC B's display cluster next to PC A — layout is synced and auto-saved across restarts.",
         }
     }
 
     pub fn preset_right(&self) -> &'static str {
         match self.lang {
-            Language::Vi => "Bên phải",
-            Language::En => "Right",
+            Language::Vi => "B bên phải A",
+            Language::En => "B Right of A",
         }
     }
 
     pub fn preset_left(&self) -> &'static str {
         match self.lang {
-            Language::Vi => "Bên trái",
-            Language::En => "Left",
+            Language::Vi => "B bên trái A",
+            Language::En => "B Left of A",
         }
     }
 
     pub fn preset_top(&self) -> &'static str {
         match self.lang {
-            Language::Vi => "Phía trên",
-            Language::En => "Top",
+            Language::Vi => "B phía trên A",
+            Language::En => "B Above A",
         }
     }
 
     pub fn preset_bottom(&self) -> &'static str {
         match self.lang {
-            Language::Vi => "Phía dưới",
-            Language::En => "Bottom",
+            Language::Vi => "B phía dưới A",
+            Language::En => "B Below A",
         }
     }
 
