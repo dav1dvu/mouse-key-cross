@@ -1,8 +1,8 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -48,7 +48,11 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
     let engine = EngineHandle::start(&config, autostart_mode)?;
 
     let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
-    let tray = SystemTray::spawn(tray_tx)?;
+    let tray = Arc::new(SystemTray::spawn(tray_tx)?);
+    let exiting = Arc::new(AtomicBool::new(false));
+    let visible = Arc::new(AtomicBool::new(!autostart_mode));
+    let main_hwnd = Arc::new(AtomicIsize::new(0));
+    let manual_ip_shared = Arc::new(Mutex::new(config.manual_peer_ip.clone()));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -64,12 +68,81 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
         options,
         Box::new(move |cc| {
             apply_minimalist_theme(&cc.egui_ctx);
+
+            // Capture our own Win32 HWND so the tray thread can unhide/focus us even when winit is asleep.
+            let hwnd_val = find_own_window_hwnd("MouseKeyCross");
+            main_hwnd.store(hwnd_val, Ordering::SeqCst);
+
+            // Spawn dedicated 0%-CPU blocking tray command dispatcher thread.
+            // This runs even when the eframe window is hidden (Visible(false)), where update() is paused!
+            let egui_ctx = cc.egui_ctx.clone();
+            let engine_tx = engine.cmd_tx.clone();
+            let tray_clone = Arc::clone(&tray);
+            let exiting_clone = Arc::clone(&exiting);
+            let visible_clone = Arc::clone(&visible);
+            let hwnd_clone = Arc::clone(&main_hwnd);
+            let manual_ip_clone = Arc::clone(&manual_ip_shared);
+
+            let _ = std::thread::Builder::new()
+                .name("mkc-tray-dispatch".to_string())
+                .spawn(move || {
+                    while let Ok(cmd) = tray_rx.recv() {
+                        match cmd {
+                            TrayCommand::ShowWindow => {
+                                visible_clone.store(true, Ordering::SeqCst);
+                                let h = ensure_hwnd(&hwnd_clone);
+                                win32_show_and_focus(h);
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                egui_ctx.request_repaint();
+                            }
+                            TrayCommand::PairNow => {
+                                let manual_ip = manual_ip_clone
+                                    .lock()
+                                    .ok()
+                                    .and_then(|s| s.trim().parse::<Ipv4Addr>().ok());
+                                let _ = engine_tx.send(EngineCommand::StartPairing {
+                                    timeout_secs: None,
+                                    manual_ip,
+                                });
+                                visible_clone.store(true, Ordering::SeqCst);
+                                let h = ensure_hwnd(&hwnd_clone);
+                                win32_show_and_focus(h);
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                egui_ctx.request_repaint();
+                            }
+                            TrayCommand::Disconnect => {
+                                let _ = engine_tx.send(EngineCommand::Disconnect);
+                                egui_ctx.request_repaint();
+                            }
+                            TrayCommand::Exit => {
+                                exiting_clone.store(true, Ordering::SeqCst);
+                                let _ = engine_tx.send(EngineCommand::Shutdown);
+                                tray_clone.remove_icon();
+                                std::thread::sleep(Duration::from_millis(80));
+                                let h = ensure_hwnd(&hwnd_clone);
+                                win32_close_window(h);
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                                egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                egui_ctx.request_repaint();
+                                std::thread::sleep(Duration::from_millis(250));
+                                std::process::exit(0);
+                            }
+                        }
+                    }
+                });
+
             Ok(Box::new(MouseKeyCrossApp::new(
                 config,
                 engine,
                 tray,
-                tray_rx,
-                !autostart_mode,
+                visible,
+                exiting,
+                main_hwnd,
+                manual_ip_shared,
             )))
         }),
     )
@@ -77,6 +150,75 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(windows)]
+fn find_own_window_hwnd(title: &str) -> isize {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+        if hwnd.is_null() {
+            return 0;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == GetCurrentProcessId() {
+            hwnd as isize
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn find_own_window_hwnd(_title: &str) -> isize {
+    0
+}
+
+fn ensure_hwnd(slot: &AtomicIsize) -> isize {
+    let cur = slot.load(Ordering::Acquire);
+    if cur != 0 {
+        return cur;
+    }
+    let found = find_own_window_hwnd("MouseKeyCross");
+    if found != 0 {
+        slot.store(found, Ordering::Release);
+    }
+    found
+}
+
+#[cfg(windows)]
+fn win32_show_and_focus(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_SHOW);
+            ShowWindow(hwnd as HWND, SW_RESTORE);
+            SetForegroundWindow(hwnd as HWND);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_show_and_focus(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn win32_close_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_close_window(_hwnd: isize) {}
 
 fn apply_minimalist_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::light();
@@ -118,11 +260,12 @@ fn apply_minimalist_theme(ctx: &egui::Context) {
 struct MouseKeyCrossApp {
     config: AppConfig,
     engine: EngineHandle,
-    tray: SystemTray,
-    tray_rx: Receiver<TrayCommand>,
+    tray: Arc<SystemTray>,
     tab: Tab,
-    visible: bool,
+    visible: Arc<AtomicBool>,
     exiting: Arc<AtomicBool>,
+    main_hwnd: Arc<AtomicIsize>,
+    manual_ip_shared: Arc<Mutex<String>>,
     drag_peer_raw: Option<(f32, f32)>,
     last_tooltip: String,
     ui_notice: String,
@@ -132,18 +275,21 @@ impl MouseKeyCrossApp {
     fn new(
         config: AppConfig,
         engine: EngineHandle,
-        tray: SystemTray,
-        tray_rx: Receiver<TrayCommand>,
-        visible: bool,
+        tray: Arc<SystemTray>,
+        visible: Arc<AtomicBool>,
+        exiting: Arc<AtomicBool>,
+        main_hwnd: Arc<AtomicIsize>,
+        manual_ip_shared: Arc<Mutex<String>>,
     ) -> Self {
         Self {
             config,
             engine,
             tray,
-            tray_rx,
             tab: Tab::Overview,
             visible,
-            exiting: Arc::new(AtomicBool::new(false)),
+            exiting,
+            main_hwnd,
+            manual_ip_shared,
             drag_peer_raw: None,
             last_tooltip: String::new(),
             ui_notice: String::new(),
@@ -151,43 +297,16 @@ impl MouseKeyCrossApp {
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        self.visible = false;
+        let _ = ensure_hwnd(&self.main_hwnd);
+        self.visible.store(false, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn show_from_tray(&mut self, ctx: &egui::Context) {
-        self.visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    }
-
     fn save_config_silent(&mut self) {
-        let _ = self.config.save();
-    }
-
-    fn handle_tray_commands(&mut self, ctx: &egui::Context) {
-        while let Ok(cmd) = self.tray_rx.try_recv() {
-            match cmd {
-                TrayCommand::ShowWindow => self.show_from_tray(ctx),
-                TrayCommand::PairNow => {
-                    let manual_ip = self.config.manual_peer_ip.trim().parse::<Ipv4Addr>().ok();
-                    let _ = self.engine.cmd_tx.send(EngineCommand::StartPairing {
-                        timeout_secs: None,
-                        manual_ip,
-                    });
-                    self.show_from_tray(ctx);
-                }
-                TrayCommand::Disconnect => {
-                    let _ = self.engine.cmd_tx.send(EngineCommand::Disconnect);
-                }
-                TrayCommand::Exit => {
-                    self.exiting.store(true, Ordering::SeqCst);
-                    let _ = self.engine.cmd_tx.send(EngineCommand::Shutdown);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            }
+        if let Ok(mut ip) = self.manual_ip_shared.lock() {
+            *ip = self.config.manual_peer_ip.clone();
         }
+        let _ = self.config.save();
     }
 
     fn sync_tray_tooltip(&mut self, snap: &SharedRuntimeState) {
@@ -215,7 +334,7 @@ impl MouseKeyCrossApp {
 
 impl eframe::App for MouseKeyCrossApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_tray_commands(ctx);
+        let _ = ensure_hwnd(&self.main_hwnd);
 
         // Intercept window X button -> minimize to system tray instead of killing app
         if ctx.input(|i| i.viewport().close_requested()) && !self.exiting.load(Ordering::Acquire) {
@@ -240,11 +359,9 @@ impl eframe::App for MouseKeyCrossApp {
 
         self.sync_tray_tooltip(&snap);
 
-        // Poll lightly so tray clicks wake the window promptly while staying near 0% CPU when hidden
-        if self.visible {
+        if self.visible.load(Ordering::Acquire) {
             ctx.request_repaint_after(Duration::from_millis(120));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(250));
             return;
         }
 

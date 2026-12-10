@@ -29,7 +29,8 @@ mod imp {
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         PostMessageW, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
         HICON, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-        TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -134,13 +135,14 @@ mod imp {
                             SetForegroundWindow(hwnd);
                             let selected = TrackPopupMenu(
                                 menu,
-                                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                 pt.x,
                                 pt.y,
                                 0,
                                 hwnd,
                                 null(),
                             ) as usize;
+                            PostMessageW(hwnd, WM_NULL, 0, 0);
                             DestroyMenu(menu);
 
                             if let Some(tx) = TRAY_TX.get() {
@@ -270,6 +272,16 @@ mod imp {
                 PostMessageW(self.hwnd as HWND, WM_TRAY_UPDATE_TIP, 0, ptr);
             }
         }
+
+        pub fn remove_icon(&self) {
+            unsafe {
+                let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = self.hwnd as HWND;
+                nid.uID = 1;
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        }
     }
 
     impl Drop for SystemTray {
@@ -293,4 +305,5 @@ impl SystemTray {
         Ok(Self)
     }
     pub fn set_tooltip(&self, _tip: String) {}
+    pub fn remove_icon(&self) {}
 }
