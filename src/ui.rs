@@ -220,7 +220,51 @@ fn win32_close_window(hwnd: isize) {
 #[cfg(not(windows))]
 fn win32_close_window(_hwnd: isize) {}
 
+fn install_vietnamese_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    let proportional_candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+    for path in proportional_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("win_ui".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "win_ui".to_owned());
+            break;
+        }
+    }
+
+    let mono_candidates = [
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert("win_mono".to_owned(), egui::FontData::from_owned(bytes));
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, "win_mono".to_owned());
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 fn apply_minimalist_theme(ctx: &egui::Context) {
+    install_vietnamese_fonts(ctx);
     let mut visuals = egui::Visuals::light();
     visuals.window_fill = BG_CANVAS;
     visuals.panel_fill = BG_CANVAS;

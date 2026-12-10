@@ -115,14 +115,14 @@ mod imp {
                     WM_RBUTTONUP => {
                         let menu = CreatePopupMenu();
                         if !menu.is_null() {
-                            let open_w: Vec<u16> = "Open MouseKeyCross / Mo giao dien\0"
+                            let open_w: Vec<u16> = "Open MouseKeyCross / Mở giao diện\0"
                                 .encode_utf16()
                                 .collect();
                             let pair_w: Vec<u16> =
-                                "Search & Pair / Tim kiem ghep cap\0".encode_utf16().collect();
+                                "Search & Pair / Tìm kiếm ghép cặp\0".encode_utf16().collect();
                             let disc_w: Vec<u16> =
-                                "Disconnect / Ngat ket noi\0".encode_utf16().collect();
-                            let exit_w: Vec<u16> = "Exit / Thoat\0".encode_utf16().collect();
+                                "Disconnect / Ngắt kết nối\0".encode_utf16().collect();
+                            let exit_w: Vec<u16> = "Exit / Thoát\0".encode_utf16().collect();
 
                             AppendMenuW(menu, MF_STRING, CMD_OPEN, open_w.as_ptr());
                             AppendMenuW(menu, MF_STRING, CMD_PAIR, pair_w.as_ptr());
