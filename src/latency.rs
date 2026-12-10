@@ -16,6 +16,20 @@ pub struct LatencyStats {
     pub max_us: u64,
 }
 
+impl LatencyStats {
+    pub fn p50_ms(self) -> f64 {
+        self.p50_us as f64 / 1000.0
+    }
+
+    pub fn p95_ms(self) -> f64 {
+        self.p95_us as f64 / 1000.0
+    }
+
+    pub fn p99_ms(self) -> f64 {
+        self.p99_us as f64 / 1000.0
+    }
+}
+
 impl LatencyTracker {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);

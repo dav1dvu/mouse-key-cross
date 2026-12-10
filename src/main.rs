@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{bail, Context, Result};
@@ -6,6 +8,9 @@ use mouse_key_cross::protocol::Edge;
 use mouse_key_cross::transport::{DEFAULT_DATA_PORT, DEFAULT_DISCOVERY_PORT};
 
 enum Mode {
+    Gui {
+        autostart: bool,
+    },
     Host {
         peer: Option<SocketAddr>,
         edge: Edge,
@@ -20,33 +25,26 @@ enum Mode {
 }
 
 fn print_usage() {
-    println!("mouse-key-cross v0.1.0 - Chia se chuot & ban phim sieu thap do tre qua Wi-Fi/LAN");
+    println!("mouse-key-cross v0.2.0 - Minimalist Windows LAN/Wi-Fi Mouse, Keyboard, Audio & Clipboard Sharing");
     println!();
-    println!("CACH DUNG:");
-    println!("  Tren Lap B (may nhan dieu khien):");
-    println!("    mouse-key-cross.exe client [--port 24800]");
+    println!("GUI MODE (Default):");
+    println!("  mouse-key-cross.exe                   Open Minimalist UI");
+    println!("  mouse-key-cross.exe --autostart       Start with Windows (60s auto-search, then minimize to tray)");
     println!();
-    println!("  Tren Lap A (may cam chuot & ban phim):");
-    println!("    mouse-key-cross.exe host [--edge right|left|top|bottom] [--peer <IP_LAP_B>] [--port 24800]");
-    println!();
-    println!("VI DU:");
-    println!("  Lap B:  mouse-key-cross.exe client");
-    println!("  Lap A:  mouse-key-cross.exe host                       (tu tim Lap B, mac dinh mep PHAI)");
-    println!("  Lap A:  mouse-key-cross.exe host --edge left           (Lap B o ben TRAI)");
-    println!("  Lap A:  mouse-key-cross.exe host --peer 192.168.1.25   (ket noi thang IP Lap B)");
-    println!();
-    println!("PHIM TAT KHAN CAP (tren Lap A):");
-    println!("  Ctrl+Alt+F12 | Ctrl+Alt+Backspace | Pause : Thu hoi chuot & ban phim ve Lap A ngay lap tuc");
-    println!("  (Tu dong thu hoi sau 1.2s hoac ngay lap tuc neu Lap B tat/mat ket noi)");
+    println!("HEADLESS CLI MODE (Legacy / Advanced):");
+    println!("  mouse-key-cross.exe client [--port 24800]");
+    println!("  mouse-key-cross.exe host [--edge right|left|top|bottom] [--peer <IP>] [--port 24800]");
 }
 
 fn parse_args() -> Result<Mode> {
     let mut args = std::env::args().skip(1);
     let Some(cmd) = args.next() else {
-        return Ok(Mode::Help);
+        return Ok(Mode::Gui { autostart: false });
     };
 
     match cmd.to_ascii_lowercase().as_str() {
+        "--autostart" => Ok(Mode::Gui { autostart: true }),
+        "gui" | "ui" => Ok(Mode::Gui { autostart: false }),
         "-h" | "--help" | "help" => Ok(Mode::Help),
         "host" | "server" => {
             let mut edge = Edge::Right;
@@ -122,12 +120,13 @@ fn parse_args() -> Result<Mode> {
                 discovery_port,
             })
         }
-        other => bail!("unknown mode '{other}'. Expected 'host' or 'client'. Use --help for usage."),
+        other => bail!("unknown argument '{other}'. Use --help for usage."),
     }
 }
 
 fn main() -> Result<()> {
     match parse_args()? {
+        Mode::Gui { autostart } => mouse_key_cross::ui::run_gui(autostart),
         Mode::Help => {
             print_usage();
             Ok(())
