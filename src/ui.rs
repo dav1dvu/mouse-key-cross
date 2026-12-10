@@ -74,6 +74,9 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
             // Capture our own Win32 HWND so the tray thread can unhide/focus us even when winit is asleep.
             let hwnd_val = find_own_window_hwnd("MouseKeyCross");
             main_hwnd.store(hwnd_val, Ordering::SeqCst);
+            if autostart_mode && hwnd_val != 0 {
+                win32_hide_window(hwnd_val);
+            }
 
             // Spawn dedicated 0%-CPU blocking tray command dispatcher thread.
             // This runs even when the eframe window is hidden (Visible(false)), where update() is paused!
@@ -207,6 +210,36 @@ fn win32_show_and_focus(hwnd: isize) {
 
 #[cfg(not(windows))]
 fn win32_show_and_focus(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn win32_hide_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    if hwnd != 0 {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_hide_window(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn win32_is_window_visible(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    if hwnd != 0 {
+        unsafe { IsWindowVisible(hwnd as HWND) != 0 }
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_is_window_visible(_hwnd: isize) -> bool {
+    true
+}
 
 #[cfg(windows)]
 fn win32_close_window(hwnd: isize) {
@@ -343,9 +376,10 @@ impl MouseKeyCrossApp {
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        let _ = ensure_hwnd(&self.main_hwnd);
+        let h = ensure_hwnd(&self.main_hwnd);
         self.visible.store(false, Ordering::SeqCst);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        win32_hide_window(h);
     }
 
     fn save_config_silent(&mut self) {
@@ -385,7 +419,7 @@ impl MouseKeyCrossApp {
 
 impl eframe::App for MouseKeyCrossApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let _ = ensure_hwnd(&self.main_hwnd);
+        let hwnd = ensure_hwnd(&self.main_hwnd);
 
         // Intercept window X button -> minimize to system tray instead of killing app
         if ctx.input(|i| i.viewport().close_requested()) && !self.exiting.load(Ordering::Acquire) {
@@ -410,11 +444,22 @@ impl eframe::App for MouseKeyCrossApp {
 
         self.sync_tray_tooltip(&snap);
 
-        if self.visible.load(Ordering::Acquire) {
-            ctx.request_repaint_after(Duration::from_millis(120));
-        } else {
+        if !self.visible.load(Ordering::Acquire) {
+            // Ensure Windows actually hides the viewport (prevents a stray black OpenGL window on --autostart)
+            if hwnd != 0 && win32_is_window_visible(hwnd) {
+                win32_hide_window(hwnd);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            // Paint clean warm background so even a transient frame is never solid black
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(BG_CANVAS))
+                .show(ctx, |_| {});
             return;
         }
+
+        let fast_refresh = matches!(snap.status, ConnectionStatus::Searching { .. })
+            || snap.transfers.iter().any(|t| !t.completed && t.error.is_none());
+        ctx.request_repaint_after(Duration::from_millis(if fast_refresh { 120 } else { 250 }));
 
         // Global keyboard navigation (when not typing in a text input)
         if !ctx.wants_keyboard_input() {
@@ -651,6 +696,12 @@ impl MouseKeyCrossApp {
                     ConnectionStatus::Searching { .. } => {
                         if ui.button(tr.btn_stop_search()).clicked() {
                             let _ = self.engine.cmd_tx.send(EngineCommand::StopPairing);
+                            if let Ok(mut s) = self.engine.state.lock() {
+                                if matches!(s.status, ConnectionStatus::Searching { .. }) {
+                                    s.status = ConnectionStatus::Idle;
+                                }
+                            }
+                            ui.ctx().request_repaint();
                         }
                     }
                     ConnectionStatus::Idle => {

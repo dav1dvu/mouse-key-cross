@@ -340,8 +340,10 @@ fn run_engine_loop(
     let mut sync_tx: Option<Sender<SyncMessage>> = None;
     let mut sync_stop: Option<Arc<AtomicBool>> = None;
     let mut sync_alive: Option<Arc<AtomicBool>> = None;
+    let tcp_dialing = Arc::new(AtomicBool::new(false));
     let mut last_tcp_connect_attempt = Instant::now() - Duration::from_secs(10);
     let mut connected_at: Option<Instant> = None;
+    let mut last_iface_refresh = Instant::now() - Duration::from_secs(10);
 
     let mut mouse_seq: u32 = 0;
     let mut last_incoming_mouse_seq: u32 = 0;
@@ -364,6 +366,9 @@ fn run_engine_loop(
                                  clip_guard: &Arc<ClipboardGuard>,
                                  hooks_topology_tx: Sender<SyncMessage>|
      -> Option<(Sender<SyncMessage>, Arc<AtomicBool>, Arc<AtomicBool>)> {
+        // CRITICAL on Windows: accepted sockets inherit nonblocking=true from TcpListener!
+        // Resetting to blocking mode ensures read_timeout sleeps in kernel (0% CPU) instead of spinning!
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -530,9 +535,11 @@ fn run_engine_loop(
                 EngineCommand::StopPairing => {
                     is_searching = false;
                     searching_deadline = None;
+                    manual_target_ip = None;
                     if peer_addr.is_none() {
                         if let Ok(mut s) = state.lock() {
                             s.status = ConnectionStatus::Idle;
+                            s.status_message.clear();
                         }
                     }
                 }
@@ -939,6 +946,25 @@ fn run_engine_loop(
         }
 
         // 5. Discovery broadcast & listener on UDP 24801
+        // Refresh local LAN/Wi-Fi interfaces periodically while searching (critical after Windows boot
+        // when Wi-Fi connects 5-20s after --autostart launches, preventing self-pairing!).
+        if (is_searching || local_ips.is_empty())
+            && last_iface_refresh.elapsed() >= Duration::from_secs(2)
+        {
+            last_iface_refresh = Instant::now();
+            let refreshed = list_lan_ipv4_interfaces();
+            if !refreshed.is_empty() {
+                local_ips = refreshed.iter().map(|i| i.ip).collect();
+                let primary_ip = refreshed[0].ip.to_string();
+                if let Ok(mut s) = state.lock() {
+                    if s.local_ip != primary_ip {
+                        s.local_ip = primary_ip.clone();
+                        s.local_inventory.ip = primary_ip;
+                    }
+                }
+            }
+        }
+
         if is_searching && peer_addr.is_none() && last_disc_broadcast.elapsed() >= Duration::from_millis(400) {
             last_disc_broadcast = Instant::now();
             let req = Packet::DiscoverReq {
@@ -953,16 +979,32 @@ fn run_engine_loop(
                 );
             } else {
                 let ifaces = list_lan_ipv4_interfaces();
+                if !ifaces.is_empty() {
+                    local_ips = ifaces.iter().map(|i| i.ip).collect();
+                }
                 for iface in &ifaces {
+                    // Bind per-interface socket so VPNs (CloudflareWARP/Tailscale) never hijack Wi-Fi broadcasts
+                    if let Ok(tx_sock) = UdpSocket::bind(SocketAddrV4::new(iface.ip, 0)) {
+                        let _ = tx_sock.set_broadcast(true);
+                        let _ = tx_sock.send_to(
+                            &req,
+                            SocketAddr::V4(SocketAddrV4::new(iface.broadcast, cfg.discovery_port)),
+                        );
+                        let _ = tx_sock.send_to(
+                            &req,
+                            SocketAddr::V4(SocketAddrV4::new(
+                                Ipv4Addr::BROADCAST,
+                                cfg.discovery_port,
+                            )),
+                        );
+                    }
+                }
+                if ifaces.is_empty() {
                     let _ = disc_sock.send_to(
                         &req,
-                        SocketAddr::V4(SocketAddrV4::new(iface.broadcast, cfg.discovery_port)),
+                        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, cfg.discovery_port)),
                     );
                 }
-                let _ = disc_sock.send_to(
-                    &req,
-                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, cfg.discovery_port)),
-                );
             }
         }
 
@@ -1068,6 +1110,8 @@ fn run_engine_loop(
                 let _ = std::thread::Builder::new()
                     .name("mkc-tcp-accept".to_string())
                     .spawn(move || {
+                        // CRITICAL on Windows: accepted sockets inherit nonblocking=true from TcpListener!
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let stop = AtomicBool::new(false);
@@ -1101,32 +1145,36 @@ fn run_engine_loop(
         }
 
         if let Some(SocketAddr::V4(peer_v4)) = peer_addr {
-            if sync_tx.is_none() && last_tcp_connect_attempt.elapsed() >= Duration::from_secs(1) {
+            if sync_tx.is_none()
+                && !tcp_dialing.load(Ordering::Acquire)
+                && last_tcp_connect_attempt.elapsed() >= Duration::from_secs(1)
+            {
                 let my_ip = local_ips.first().copied().unwrap_or(Ipv4Addr::LOCALHOST);
                 let allow_fallback = connected_at
                     .map(|t| t.elapsed() >= Duration::from_millis(2500))
                     .unwrap_or(true);
-                // Higher IP initiates TCP connect immediately; lower IP acts as fallback after 2.5s
+                // Higher IP initiates TCP connect immediately; lower IP acts as fallback after 2.5s.
+                // Dial asynchronously on a worker thread so the UDP mouse/keyboard hot loop NEVER stalls!
                 if my_ip >= *peer_v4.ip() || allow_fallback {
                     last_tcp_connect_attempt = Instant::now();
+                    tcp_dialing.store(true, Ordering::Release);
                     let target = SocketAddr::V4(SocketAddrV4::new(*peer_v4.ip(), cfg.sync_port));
-                    if let Ok(mut stream) =
-                        TcpStream::connect_timeout(&target, Duration::from_millis(400))
-                    {
-                        let _ = stream.set_nodelay(true);
-                        if write_stream_header(&mut stream, StreamKind::Control).is_ok() {
-                            if let Some((tx, stop, alive)) = start_control_session(
-                                stream,
-                                &state,
-                                &clip_guard,
-                                inbound_ctrl_tx.clone(),
-                            ) {
-                                sync_tx = Some(tx);
-                                sync_stop = Some(stop);
-                                sync_alive = Some(alive);
+                    let dialing_flag = Arc::clone(&tcp_dialing);
+                    let ctrl_tx_d = accepted_ctrl_tx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("mkc-tcp-dial".to_string())
+                        .spawn(move || {
+                            if let Ok(mut stream) =
+                                TcpStream::connect_timeout(&target, Duration::from_millis(500))
+                            {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_nodelay(true);
+                                if write_stream_header(&mut stream, StreamKind::Control).is_ok() {
+                                    let _ = ctrl_tx_d.send(stream);
+                                }
                             }
-                        }
-                    }
+                            dialing_flag.store(false, Ordering::Release);
+                        });
                 }
             }
         }
@@ -1416,6 +1464,7 @@ fn run_engine_loop(
 /// the control/clipboard channel. Uses `read_sync_message_interruptible` so Wi-Fi jitter
 /// never desyncs chunks, and sends a 1-byte ACK on `FileComplete` before closing.
 fn handle_incoming_file_stream(mut stream: TcpStream, state: Arc<Mutex<SharedRuntimeState>>) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let stop = AtomicBool::new(false);
