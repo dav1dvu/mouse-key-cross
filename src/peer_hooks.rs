@@ -7,8 +7,9 @@ mod imp {
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-    use std::sync::mpsc::SyncSender;
+    use std::sync::mpsc::{SyncSender, TrySendError};
     use std::sync::{Arc, Mutex, OnceLock, RwLock};
+    use std::time::Instant;
 
     use anyhow::{bail, Result};
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
@@ -19,8 +20,8 @@ mod imp {
         OPENFILENAMEW,
     };
     use windows_sys::Win32::UI::Input::{
-        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-        RAWINPUTHEADER, RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
+        GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+        RIDEV_INPUTSINK, RID_HEADER, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -106,17 +107,47 @@ mod imp {
         }
     }
 
+    /// If the engine thread hasn't updated its heartbeat within this window, the hook
+    /// automatically disarms `remote_active` so the local laptop can NEVER be locked out.
+    const HOOK_ENGINE_WATCHDOG_MS: u64 = 1500;
+
     struct PeerHookShared {
         tx: SyncSender<PeerHookEvent>,
         remote_active: AtomicBool,
         peer_online: AtomicBool,
+        has_mouse_filter: AtomicBool,
+        has_keyboard_filter: AtomicBool,
         park_x: AtomicI32,
         park_y: AtomicI32,
         last_mouse_handle: AtomicU64,
         last_keyboard_handle: AtomicU64,
+        started_at: Instant,
+        engine_heartbeat_ms: AtomicU64,
         topology: RwLock<DesktopTopology>,
         filter: RwLock<DeviceFilter>,
         rescue: Mutex<RescueHotkeyTracker>,
+    }
+
+    impl PeerHookShared {
+        #[inline]
+        fn elapsed_ms(&self) -> u64 {
+            self.started_at.elapsed().as_millis() as u64
+        }
+
+        #[inline]
+        fn is_engine_alive(&self) -> bool {
+            let now = self.elapsed_ms();
+            let last = self.engine_heartbeat_ms.load(Ordering::Relaxed);
+            now.saturating_sub(last) <= HOOK_ENGINE_WATCHDOG_MS
+        }
+
+        #[inline]
+        fn disarm_remote(&self) {
+            self.remote_active.store(false, Ordering::Release);
+            if let Ok(mut r) = self.rescue.lock() {
+                r.reset();
+            }
+        }
     }
 
     static PEER_HOOK_SHARED: OnceLock<Arc<PeerHookShared>> = OnceLock::new();
@@ -129,36 +160,30 @@ mod imp {
     ) -> LRESULT {
         if msg == WM_INPUT {
             if let Some(shared) = PEER_HOOK_SHARED.get() {
+                // Zero-cost fast path: skip GetRawInputData completely when idle or when all devices are shared.
+                if !shared.peer_online.load(Ordering::Relaxed)
+                    || (!shared.has_mouse_filter.load(Ordering::Relaxed)
+                        && !shared.has_keyboard_filter.load(Ordering::Relaxed))
+                {
+                    return 0;
+                }
                 let mut header: RAWINPUTHEADER = std::mem::zeroed();
                 let mut size = size_of::<RAWINPUTHEADER>() as u32;
                 let got = GetRawInputData(
                     lparam as HRAWINPUT,
-                    RID_INPUT,
+                    RID_HEADER,
                     &mut header as *mut _ as *mut _,
                     &mut size,
                     size_of::<RAWINPUTHEADER>() as u32,
                 );
-                // Fallback if full RAWINPUT struct is needed
-                if got == u32::MAX {
-                    let mut raw: RAWINPUT = std::mem::zeroed();
-                    let mut raw_size = size_of::<RAWINPUT>() as u32;
-                    if GetRawInputData(
-                        lparam as HRAWINPUT,
-                        RID_INPUT,
-                        &mut raw as *mut _ as *mut _,
-                        &mut raw_size,
-                        size_of::<RAWINPUTHEADER>() as u32,
-                    ) != u32::MAX
-                    {
-                        header = raw.header;
-                    }
-                }
-                let h = header.hDevice as usize as u64;
-                if h != 0 {
-                    if header.dwType == RIM_TYPEMOUSE {
-                        shared.last_mouse_handle.store(h, Ordering::Relaxed);
-                    } else if header.dwType == RIM_TYPEKEYBOARD {
-                        shared.last_keyboard_handle.store(h, Ordering::Relaxed);
+                if got != u32::MAX {
+                    let h = header.hDevice as usize as u64;
+                    if h != 0 {
+                        if header.dwType == RIM_TYPEMOUSE {
+                            shared.last_mouse_handle.store(h, Ordering::Relaxed);
+                        } else if header.dwType == RIM_TYPEKEYBOARD {
+                            shared.last_keyboard_handle.store(h, Ordering::Relaxed);
+                        }
                     }
                 }
             }
@@ -174,27 +199,42 @@ mod imp {
     ) -> LRESULT {
         if n_code >= 0 {
             if let Some(shared) = PEER_HOOK_SHARED.get() {
+                let remote = shared.remote_active.load(Ordering::Acquire);
+                let peer_online = shared.peer_online.load(Ordering::Acquire);
+
+                // Ultra-fast idle path: zero locks, zero work when disconnected.
+                if !remote && !peer_online {
+                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                }
+
                 let info = &*(l_param as *const MSLLHOOKSTRUCT);
                 if (info.flags & LLMHF_INJECTED) != 0 {
                     return CallNextHookEx(null_mut(), n_code, w_param, l_param);
                 }
 
-                // Check per-device filter: if this physical mouse is NOT shared, let Windows handle it locally!
-                let cur_mouse = shared.last_mouse_handle.load(Ordering::Relaxed);
-                let allowed = shared
-                    .filter
-                    .read()
-                    .map(|f| f.mouse_allowed(cur_mouse))
-                    .unwrap_or(true);
-                if !allowed {
+                // Engine watchdog: if engine hung or died, NEVER trap the user's mouse!
+                if remote && !shared.is_engine_alive() {
+                    shared.disarm_remote();
                     return CallNextHookEx(null_mut(), n_code, w_param, l_param);
                 }
 
+                // Check per-device filter only when a custom mouse filter is configured.
+                if shared.has_mouse_filter.load(Ordering::Relaxed) {
+                    let cur_mouse = shared.last_mouse_handle.load(Ordering::Relaxed);
+                    let allowed = shared
+                        .filter
+                        .read()
+                        .map(|f| f.mouse_allowed(cur_mouse))
+                        .unwrap_or(true);
+                    if !allowed {
+                        return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                    }
+                }
+
                 let msg = w_param as u32;
-                let remote = shared.remote_active.load(Ordering::Acquire);
 
                 if !remote {
-                    if msg == WM_MOUSEMOVE && shared.peer_online.load(Ordering::Acquire) {
+                    if msg == WM_MOUSEMOVE && peer_online && shared.is_engine_alive() {
                         let cross = shared
                             .topology
                             .read()
@@ -202,26 +242,38 @@ mod imp {
                             .and_then(|topo| topo.check_exit_to_peer(info.pt.x, info.pt.y));
 
                         if let Some(c) = cross {
-                            shared.remote_active.store(true, Ordering::Release);
-                            if let Ok(mut r) = shared.rescue.lock() {
-                                r.reset();
-                            }
-                            let (px, py) = (
-                                shared.park_x.load(Ordering::Relaxed),
-                                shared.park_y.load(Ordering::Relaxed),
-                            );
-                            SetCursorPos(px, py);
-                            let _ = shared.tx.try_send(PeerHookEvent::EnterRemote {
+                            let ev = PeerHookEvent::EnterRemote {
                                 edge: c.exit_edge,
                                 pos_ratio: c.pos_ratio,
                                 target_x: c.target_x,
                                 target_y: c.target_y,
-                            });
-                            return 1;
+                            };
+                            if shared.tx.try_send(ev).is_ok() {
+                                shared.remote_active.store(true, Ordering::Release);
+                                if let Ok(mut r) = shared.rescue.lock() {
+                                    r.reset();
+                                }
+                                let (px, py) = (
+                                    shared.park_x.load(Ordering::Relaxed),
+                                    shared.park_y.load(Ordering::Relaxed),
+                                );
+                                SetCursorPos(px, py);
+                                return 1;
+                            }
                         }
                     }
                     return CallNextHookEx(null_mut(), n_code, w_param, l_param);
                 }
+
+                let send_or_disarm = |ev: PeerHookEvent| -> LRESULT {
+                    match shared.tx.try_send(ev) {
+                        Ok(()) | Err(TrySendError::Full(_)) => 1,
+                        Err(TrySendError::Disconnected(_)) => {
+                            shared.disarm_remote();
+                            CallNextHookEx(null_mut(), n_code, w_param, l_param)
+                        }
+                    }
+                };
 
                 match msg {
                     WM_MOUSEMOVE => {
@@ -230,51 +282,45 @@ mod imp {
                         let dx = info.pt.x - px;
                         let dy = info.pt.y - py;
                         if dx != 0 || dy != 0 {
-                            let _ = shared.tx.try_send(PeerHookEvent::MouseMove { dx, dy });
+                            return send_or_disarm(PeerHookEvent::MouseMove { dx, dy });
                         }
                         return 1;
                     }
                     WM_LBUTTONDOWN => {
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: MouseButton::Left,
                             down: true,
                         });
-                        return 1;
                     }
                     WM_LBUTTONUP => {
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: MouseButton::Left,
                             down: false,
                         });
-                        return 1;
                     }
                     WM_RBUTTONDOWN => {
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: MouseButton::Right,
                             down: true,
                         });
-                        return 1;
                     }
                     WM_RBUTTONUP => {
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: MouseButton::Right,
                             down: false,
                         });
-                        return 1;
                     }
                     WM_MBUTTONDOWN => {
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: MouseButton::Middle,
                             down: true,
                         });
-                        return 1;
                     }
                     WM_MBUTTONUP => {
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: MouseButton::Middle,
                             down: false,
                         });
-                        return 1;
                     }
                     WM_XBUTTONDOWN | WM_XBUTTONUP => {
                         let xbutton = ((info.mouseData >> 16) & 0xFFFF) as u16;
@@ -283,19 +329,17 @@ mod imp {
                         } else {
                             MouseButton::X2
                         };
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseButton {
+                        return send_or_disarm(PeerHookEvent::MouseButton {
                             button: btn,
                             down: msg == WM_XBUTTONDOWN,
                         });
-                        return 1;
                     }
                     WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                         let delta = ((info.mouseData >> 16) as i16) as i32;
-                        let _ = shared.tx.try_send(PeerHookEvent::MouseWheel {
+                        return send_or_disarm(PeerHookEvent::MouseWheel {
                             delta,
                             horizontal: msg == WM_MOUSEHWHEEL,
                         });
-                        return 1;
                     }
                     _ => {}
                 }
@@ -311,8 +355,19 @@ mod imp {
     ) -> LRESULT {
         if n_code >= 0 {
             if let Some(shared) = PEER_HOOK_SHARED.get() {
+                // Ultra-fast path: when not in remote mode, pass keys straight through with zero locks.
+                if !shared.remote_active.load(Ordering::Acquire) {
+                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                }
+
                 let info = &*(l_param as *const KBDLLHOOKSTRUCT);
                 if (info.flags & LLKHF_INJECTED) != 0 {
+                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                }
+
+                // Engine watchdog: if engine hung or died, NEVER trap the user's keyboard!
+                if !shared.is_engine_alive() {
+                    shared.disarm_remote();
                     return CallNextHookEx(null_mut(), n_code, w_param, l_param);
                 }
 
@@ -326,28 +381,23 @@ mod imp {
                     .map(|mut r| r.on_key(vk, is_up))
                     .unwrap_or(false);
 
-                if !shared.remote_active.load(Ordering::Acquire) {
-                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
-                }
-
                 if rescue_hit {
-                    shared.remote_active.store(false, Ordering::Release);
-                    if let Ok(mut r) = shared.rescue.lock() {
-                        r.reset();
-                    }
+                    shared.disarm_remote();
                     let _ = shared.tx.try_send(PeerHookEvent::EmergencyReturn);
                     return 1;
                 }
 
-                // Check per-device keyboard filter
-                let cur_kb = shared.last_keyboard_handle.load(Ordering::Relaxed);
-                let allowed = shared
-                    .filter
-                    .read()
-                    .map(|f| f.keyboard_allowed(cur_kb))
-                    .unwrap_or(true);
-                if !allowed {
-                    return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                // Check per-device keyboard filter only when configured.
+                if shared.has_keyboard_filter.load(Ordering::Relaxed) {
+                    let cur_kb = shared.last_keyboard_handle.load(Ordering::Relaxed);
+                    let allowed = shared
+                        .filter
+                        .read()
+                        .map(|f| f.keyboard_allowed(cur_kb))
+                        .unwrap_or(true);
+                    if !allowed {
+                        return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                    }
                 }
 
                 let mut flags = 0u8;
@@ -358,15 +408,63 @@ mod imp {
                     flags |= KEY_FLAG_EXTENDED;
                 }
 
-                let _ = shared.tx.try_send(PeerHookEvent::KeyEvent {
+                match shared.tx.try_send(PeerHookEvent::KeyEvent {
                     vk,
                     scan: info.scanCode as u16,
                     flags,
-                });
-                return 1;
+                }) {
+                    Ok(()) | Err(TrySendError::Full(_)) => return 1,
+                    Err(TrySendError::Disconnected(_)) => {
+                        shared.disarm_remote();
+                        return CallNextHookEx(null_mut(), n_code, w_param, l_param);
+                    }
+                }
             }
         }
         CallNextHookEx(null_mut(), n_code, w_param, l_param)
+    }
+
+    /// Lightweight cloneable handle to control hook state from multiple threads without mutexes.
+    #[derive(Clone)]
+    pub struct PeerHookHandle {
+        shared: Arc<PeerHookShared>,
+    }
+
+    impl PeerHookHandle {
+        pub fn set_peer_online(&self, online: bool) {
+            self.shared.peer_online.store(online, Ordering::Release);
+            if !online {
+                self.set_remote_active(false);
+            }
+        }
+
+        pub fn set_remote_active(&self, active: bool) {
+            self.shared.remote_active.store(active, Ordering::Release);
+            if !active {
+                if let Ok(mut r) = self.shared.rescue.lock() {
+                    r.reset();
+                }
+            }
+        }
+
+        pub fn is_remote_active(&self) -> bool {
+            self.shared.remote_active.load(Ordering::Acquire)
+        }
+
+        pub fn heartbeat(&self) {
+            let now = self.shared.elapsed_ms();
+            self.shared
+                .engine_heartbeat_ms
+                .store(now, Ordering::Relaxed);
+        }
+
+        pub fn check_exit_to_peer(&self, x: i32, y: i32) -> Option<crate::topology::CrossingResult> {
+            self.shared
+                .topology
+                .read()
+                .ok()
+                .and_then(|topo| topo.check_exit_to_peer(x, y))
+        }
     }
 
     pub struct PeerHookController {
@@ -383,15 +481,21 @@ mod imp {
             let (lx1, ly1, lx2, ly2) = DesktopTopology::bounding_box(&topology.local_monitors);
             let park_x = (lx1 + lx2) / 2;
             let park_y = (ly1 + ly2) / 2;
+            let has_mouse_filter = filter.allowed_mice.is_some();
+            let has_keyboard_filter = filter.allowed_keyboards.is_some();
 
             let shared = Arc::new(PeerHookShared {
                 tx,
                 remote_active: AtomicBool::new(false),
                 peer_online: AtomicBool::new(false),
+                has_mouse_filter: AtomicBool::new(has_mouse_filter),
+                has_keyboard_filter: AtomicBool::new(has_keyboard_filter),
                 park_x: AtomicI32::new(park_x),
                 park_y: AtomicI32::new(park_y),
                 last_mouse_handle: AtomicU64::new(0),
                 last_keyboard_handle: AtomicU64::new(0),
+                started_at: Instant::now(),
+                engine_heartbeat_ms: AtomicU64::new(0),
                 topology: RwLock::new(topology),
                 filter: RwLock::new(filter),
                 rescue: Mutex::new(RescueHotkeyTracker::new()),
@@ -497,6 +601,19 @@ mod imp {
             Ok(Self { thread_id, shared })
         }
 
+        pub fn handle(&self) -> PeerHookHandle {
+            PeerHookHandle {
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        pub fn heartbeat(&self) {
+            let now = self.shared.elapsed_ms();
+            self.shared
+                .engine_heartbeat_ms
+                .store(now, Ordering::Relaxed);
+        }
+
         pub fn set_peer_online(&self, online: bool) {
             self.shared.peer_online.store(online, Ordering::Release);
             if !online {
@@ -527,6 +644,12 @@ mod imp {
         }
 
         pub fn update_device_filter(&self, filter: DeviceFilter) {
+            self.shared
+                .has_mouse_filter
+                .store(filter.allowed_mice.is_some(), Ordering::Release);
+            self.shared
+                .has_keyboard_filter
+                .store(filter.allowed_keyboards.is_some(), Ordering::Release);
             if let Ok(mut guard) = self.shared.filter.write() {
                 *guard = filter;
             }

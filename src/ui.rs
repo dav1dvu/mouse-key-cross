@@ -444,22 +444,26 @@ impl eframe::App for MouseKeyCrossApp {
 
         self.sync_tray_tooltip(&snap);
 
-        if !self.visible.load(Ordering::Acquire) {
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !self.visible.load(Ordering::Acquire) || is_minimized {
             // Ensure Windows actually hides the viewport (prevents a stray black OpenGL window on --autostart)
-            if hwnd != 0 && win32_is_window_visible(hwnd) {
+            if !self.visible.load(Ordering::Acquire) && hwnd != 0 && win32_is_window_visible(hwnd) {
                 win32_hide_window(hwnd);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
-            // Paint clean warm background so even a transient frame is never solid black
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(BG_CANVAS))
-                .show(ctx, |_| {});
+            // Zero-CPU idle when hidden or minimized: do NOT schedule repaint timers!
+            if !is_minimized {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none().fill(BG_CANVAS))
+                    .show(ctx, |_| {});
+            }
             return;
         }
 
         let fast_refresh = matches!(snap.status, ConnectionStatus::Searching { .. })
             || snap.transfers.iter().any(|t| !t.completed && t.error.is_none());
-        ctx.request_repaint_after(Duration::from_millis(if fast_refresh { 120 } else { 250 }));
+        // Repaint at 1 Hz when visible & idle (egui still repaints instantly on user mouse/keyboard interaction).
+        ctx.request_repaint_after(Duration::from_millis(if fast_refresh { 150 } else { 1000 }));
 
         // Global keyboard navigation (when not typing in a text input)
         if !ctx.wants_keyboard_input() {

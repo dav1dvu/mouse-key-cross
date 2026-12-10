@@ -32,6 +32,30 @@ impl Default for AudioRouteMode {
     }
 }
 
+/// Encodes PCM i16 samples into a caller-provided stack buffer with zero heap allocation.
+pub fn encode_audio_packet_into(
+    seq: u32,
+    sample_rate: u32,
+    channels: u16,
+    samples: &[i16],
+    out: &mut [u8],
+) -> usize {
+    let total = AUDIO_HEADER_LEN + samples.len() * 2;
+    debug_assert!(out.len() >= total);
+    out[0..2].copy_from_slice(&AUDIO_MAGIC);
+    out[2..6].copy_from_slice(&seq.to_le_bytes());
+    out[6..10].copy_from_slice(&sample_rate.to_le_bytes());
+    out[10..12].copy_from_slice(&channels.to_le_bytes());
+    let mut off = AUDIO_HEADER_LEN;
+    for &s in samples {
+        let b = s.to_le_bytes();
+        out[off] = b[0];
+        out[off + 1] = b[1];
+        off += 2;
+    }
+    total
+}
+
 /// Encodes PCM i16 samples into a compact UDP datagram.
 pub fn encode_audio_packet(
     seq: u32,
@@ -39,31 +63,31 @@ pub fn encode_audio_packet(
     channels: u16,
     samples: &[i16],
 ) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(AUDIO_HEADER_LEN + samples.len() * 2);
-    buf.extend_from_slice(&AUDIO_MAGIC);
-    buf.extend_from_slice(&seq.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&channels.to_le_bytes());
-    for &s in samples {
-        buf.extend_from_slice(&s.to_le_bytes());
-    }
+    let mut buf = vec![0u8; AUDIO_HEADER_LEN + samples.len() * 2];
+    encode_audio_packet_into(seq, sample_rate, channels, samples, &mut buf);
     buf
 }
 
-/// Decodes a UDP audio datagram back into `(seq, sample_rate, channels, samples)`.
-pub fn decode_audio_packet(bytes: &[u8]) -> Option<(u32, u32, u16, Vec<i16>)> {
+/// Parses the audio header and returns `(seq, sample_rate, channels, pcm_payload_bytes)` with zero allocation.
+pub fn decode_audio_header(bytes: &[u8]) -> Option<(u32, u32, u16, &[u8])> {
     if bytes.len() < AUDIO_HEADER_LEN || bytes[0..2] != AUDIO_MAGIC {
         return None;
     }
-    let payload_len = bytes.len() - AUDIO_HEADER_LEN;
-    if payload_len % 2 != 0 {
+    let payload = &bytes[AUDIO_HEADER_LEN..];
+    if payload.len() % 2 != 0 {
         return None;
     }
     let seq = u32::from_le_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
     let sample_rate = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
     let channels = u16::from_le_bytes([bytes[10], bytes[11]]);
-    let mut samples = Vec::with_capacity(payload_len / 2);
-    for chunk in bytes[AUDIO_HEADER_LEN..].chunks_exact(2) {
+    Some((seq, sample_rate, channels, payload))
+}
+
+/// Decodes a UDP audio datagram back into `(seq, sample_rate, channels, samples)`.
+pub fn decode_audio_packet(bytes: &[u8]) -> Option<(u32, u32, u16, Vec<i16>)> {
+    let (seq, sample_rate, channels, payload) = decode_audio_header(bytes)?;
+    let mut samples = Vec::with_capacity(payload.len() / 2);
+    for chunk in payload.chunks_exact(2) {
         samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
     }
     Some((seq, sample_rate, channels, samples))
@@ -172,55 +196,77 @@ fn run_loopback_sender(target: SocketAddr, stop: &AtomicBool) -> Result<()> {
     let _ = sock.set_nonblocking(true);
 
     let seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let accum: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(CHUNK_SAMPLES * 2)));
+    struct AudioTxState {
+        accum: Vec<i16>,
+        pkt_buf: [u8; AUDIO_HEADER_LEN + CHUNK_SAMPLES * 2],
+    }
+    let tx_state = Arc::new(Mutex::new(AudioTxState {
+        accum: Vec::with_capacity(CHUNK_SAMPLES * 4),
+        pkt_buf: [0u8; AUDIO_HEADER_LEN + CHUNK_SAMPLES * 2],
+    }));
 
-    let send_samples = {
+    let flush_chunks = {
         let sock = sock.try_clone().context("failed to clone audio TX socket")?;
         let seq = Arc::clone(&seq);
-        let accum = Arc::clone(&accum);
-        move |incoming: &[i16]| {
-            let mut guard = match accum.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            guard.extend_from_slice(incoming);
-            while guard.len() >= CHUNK_SAMPLES {
-                let chunk: Vec<i16> = guard.drain(..CHUNK_SAMPLES).collect();
+        move |st: &mut AudioTxState| {
+            let mut offset = 0usize;
+            while st.accum.len() - offset >= CHUNK_SAMPLES {
                 let s = seq.fetch_add(1, Ordering::Relaxed);
-                let pkt = encode_audio_packet(s, sample_rate, channels, &chunk);
-                let _ = sock.send_to(&pkt, target);
+                let len = encode_audio_packet_into(
+                    s,
+                    sample_rate,
+                    channels,
+                    &st.accum[offset..offset + CHUNK_SAMPLES],
+                    &mut st.pkt_buf,
+                );
+                let _ = sock.send_to(&st.pkt_buf[..len], target);
+                offset += CHUNK_SAMPLES;
+            }
+            if offset > 0 {
+                st.accum.drain(..offset);
             }
         }
     };
 
     // On Windows WASAPI, calling `build_input_stream` on an output device opens loopback capture!
     let stream = match default_cfg.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(
-            &config,
-            move |data: &[f32], _| {
-                let pcm: Vec<i16> = data
-                    .iter()
-                    .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-                    .collect();
-                send_samples(&pcm);
-            },
-            |err| eprintln!("[AUDIO TX] stream error: {err}"),
-            None,
-        )?,
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &config,
-            move |data: &[i16], _| {
-                send_samples(data);
-            },
-            |err| eprintln!("[AUDIO TX] stream error: {err}"),
-            None,
-        )?,
+        cpal::SampleFormat::F32 => {
+            let tx_state = Arc::clone(&tx_state);
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| {
+                    if let Ok(mut st) = tx_state.lock() {
+                        st.accum.extend(
+                            data.iter()
+                                .map(|&s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16),
+                        );
+                        flush_chunks(&mut st);
+                    }
+                },
+                |err| eprintln!("[AUDIO TX] stream error: {err}"),
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            let tx_state = Arc::clone(&tx_state);
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    if let Ok(mut st) = tx_state.lock() {
+                        st.accum.extend_from_slice(data);
+                        flush_chunks(&mut st);
+                    }
+                },
+                |err| eprintln!("[AUDIO TX] stream error: {err}"),
+                None,
+            )?
+        }
         _ => anyhow::bail!("unsupported loopback sample format"),
     };
 
     stream.play().context("failed to start loopback stream")?;
     while !stop.load(Ordering::Acquire) {
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(50));
     }
     drop(stream);
     Ok(())
@@ -244,7 +290,7 @@ fn run_audio_receiver(audio_port: u16, speaker_name: &str, stop: &AtomicBool) ->
 
     let sock = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, audio_port))
         .with_context(|| format!("failed to bind audio RX UDP port {audio_port}"))?;
-    sock.set_read_timeout(Some(Duration::from_millis(40)))?;
+    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
 
     let queue: Arc<Mutex<VecDeque<i16>>> = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_JITTER_SAMPLES)));
     let queue_play = Arc::clone(&queue);
@@ -289,9 +335,11 @@ fn run_audio_receiver(audio_port: u16, speaker_name: &str, stop: &AtomicBool) ->
     let mut buf = [0u8; 4096];
     while !stop.load(Ordering::Acquire) {
         if let Ok((n, _)) = sock.recv_from(&mut buf) {
-            if let Some((_seq, _rate, _ch, samples)) = decode_audio_packet(&buf[..n]) {
+            if let Some((_seq, _rate, _ch, payload)) = decode_audio_header(&buf[..n]) {
                 if let Ok(mut q) = queue.lock() {
-                    q.extend(samples);
+                    for chunk in payload.chunks_exact(2) {
+                        q.push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
+                    }
                     while q.len() > MAX_JITTER_SAMPLES {
                         q.pop_front();
                     }

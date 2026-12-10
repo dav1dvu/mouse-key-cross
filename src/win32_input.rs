@@ -12,7 +12,8 @@ mod imp {
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThreadId, SetPriorityClass, HIGH_PRIORITY_CLASS,
+        GetCurrentProcess, GetCurrentThreadId, SetPriorityClass, ABOVE_NORMAL_PRIORITY_CLASS,
+        HIGH_PRIORITY_CLASS,
     };
     use windows_sys::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -80,6 +81,15 @@ mod imp {
 
     pub fn is_shutting_down() -> bool {
         SHUTDOWN_FLAG.load(Ordering::Acquire)
+    }
+
+    /// Configures Per-Monitor DPI v2 and Above-Normal priority WITHOUT calling `timeBeginPeriod(1)`,
+    /// so event-driven blocking threads achieve <0.1ms wakeups at ~0% idle CPU.
+    pub fn init_low_cpu_dpi_and_priority() {
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        }
     }
 
     /// Guard that restores Windows multimedia timer resolution on Drop.

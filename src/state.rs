@@ -104,6 +104,11 @@ impl Deduplicator {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.seen.clear();
+        self.cursor = 0;
+    }
+
     /// Returns `true` if `id` is new (not seen recently) and records it.
     pub fn check_and_insert(&mut self, id: u32) -> bool {
         if self.seen.contains(&id) {
@@ -239,6 +244,9 @@ mod tests {
         assert!(dedup.check_and_insert(10));
         assert!(!dedup.check_and_insert(10));
         assert!(dedup.check_and_insert(11));
+        dedup.clear();
+        // After reconnect/session reset, previously seen IDs must be accepted again
+        assert!(dedup.check_and_insert(10));
     }
 
     #[test]
