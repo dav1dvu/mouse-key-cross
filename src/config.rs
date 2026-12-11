@@ -126,9 +126,102 @@ impl AppConfig {
     }
 }
 
-/// Checks whether MouseKeyCross is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+const AUTOSTART_TASK_NAME: &str = "MouseKeyCross";
+
+/// Builds a Task Scheduler XML definition that launches `exe_path --autostart` at logon
+/// with `HighestAvailable` (Administrator) privileges and ZERO UAC prompt, even on laptop battery.
+pub fn build_autostart_task_xml(exe_path: &str) -> String {
+    let escaped = exe_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>MouseKeyCross Elevated Autostart</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escaped}</Command>
+      <Arguments>--autostart</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
+#[cfg(windows)]
+fn delete_legacy_run_registry_entry() {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    };
+
+    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let value_name = wide_null("MouseKeyCross");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        ) == 0
+        {
+            let _ = RegDeleteValueW(hkey, value_name.as_ptr());
+            RegCloseKey(hkey);
+        }
+    }
+}
+
+/// Checks whether MouseKeyCross is registered in Windows Task Scheduler (elevated autostart)
+/// or legacy `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 #[cfg(windows)]
 pub fn is_windows_autostart_enabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let task_exists = std::process::Command::new("schtasks.exe")
+        .args(["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if task_exists {
+        return true;
+    }
+
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
     };
@@ -160,58 +253,56 @@ pub fn is_windows_autostart_enabled() -> bool {
     false
 }
 
-/// Enables or disables starting MouseKeyCross with Windows (passes `--autostart`).
+/// Enables or disables starting MouseKeyCross with Windows via Task Scheduler (`HighestAvailable`),
+/// so elevated (`requireAdministrator`) autostart runs silently on login with ZERO UAC prompt.
 #[cfg(windows)]
 pub fn set_windows_autostart(enable: bool) -> Result<()> {
-    use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
-    };
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    let subkey = wide_null("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-    let value_name = wide_null("MouseKeyCross");
-    let mut hkey: HKEY = std::ptr::null_mut();
+    // Always clean up legacy HKCU Run entry (Windows silently blocks requireAdministrator apps in HKCU\Run).
+    delete_legacy_run_registry_entry();
 
-    unsafe {
-        let open_res = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
-        if open_res != 0 {
-            anyhow::bail!("failed to open Windows Run registry key (code {open_res})");
+    if enable {
+        let exe_path = std::env::current_exe()
+            .context("failed to determine current executable path")?;
+        let xml = build_autostart_task_xml(&exe_path.to_string_lossy());
+        // Task Scheduler XML expects UTF-16LE with BOM
+        let mut utf16_bytes = Vec::with_capacity(2 + xml.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for u in xml.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
         }
 
-        let res = if enable {
-            let exe_path = std::env::current_exe()
-                .context("failed to determine current executable path")?;
-            let cmd = format!("\"{}\" --autostart", exe_path.display());
-            let wide_cmd = wide_null(&cmd);
-            let byte_len = (wide_cmd.len() * std::mem::size_of::<u16>()) as u32;
-            RegSetValueExW(
-                hkey,
-                value_name.as_ptr(),
-                0,
-                REG_SZ,
-                wide_cmd.as_ptr() as *const u8,
-                byte_len,
-            )
-        } else {
-            let del = RegDeleteValueW(hkey, value_name.as_ptr());
-            // ERROR_FILE_NOT_FOUND (2) is fine when disabling
-            if del == 2 {
-                0
-            } else {
-                del
-            }
-        };
+        let tmp_xml = std::env::temp_dir().join("mouse_key_cross_autostart.xml");
+        std::fs::write(&tmp_xml, &utf16_bytes)
+            .with_context(|| format!("failed to write temp task XML {}", tmp_xml.display()))?;
 
-        RegCloseKey(hkey);
-        if res != 0 {
-            anyhow::bail!("failed to update Windows autostart registry value (code {res})");
+        let output = std::process::Command::new("schtasks.exe")
+            .args([
+                "/Create",
+                "/TN",
+                AUTOSTART_TASK_NAME,
+                "/XML",
+                &tmp_xml.to_string_lossy(),
+                "/F",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("failed to execute schtasks.exe")?;
+        let _ = std::fs::remove_file(&tmp_xml);
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("failed to create elevated autostart task: {}", stderr.trim());
         }
+    } else {
+        let _ = std::process::Command::new("schtasks.exe")
+            .args(["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     Ok(())
 }
@@ -245,5 +336,14 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed.peer_offset, cfg.peer_offset);
         assert_eq!(parsed.shared_mouse_ids, cfg.shared_mouse_ids);
+    }
+
+    #[test]
+    fn autostart_task_xml_requests_highest_and_escapes_path() {
+        let xml = build_autostart_task_xml(r#"C:\Apps\A&B\mouse-key-cross.exe"#);
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<Arguments>--autostart</Arguments>"));
+        assert!(xml.contains(r#"C:\Apps\A&amp;B\mouse-key-cross.exe"#));
     }
 }

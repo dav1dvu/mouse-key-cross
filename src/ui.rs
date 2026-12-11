@@ -74,6 +74,9 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
             // Capture our own Win32 HWND so the tray thread can unhide/focus us even when winit is asleep.
             let hwnd_val = find_own_window_hwnd("MouseKeyCross");
             main_hwnd.store(hwnd_val, Ordering::SeqCst);
+            if hwnd_val != 0 {
+                win32_allow_uipi_drag_drop(hwnd_val);
+            }
             if autostart_mode && hwnd_val != 0 {
                 win32_hide_window(hwnd_val);
             }
@@ -189,9 +192,37 @@ fn ensure_hwnd(slot: &AtomicIsize) -> isize {
     let found = find_own_window_hwnd("MouseKeyCross");
     if found != 0 {
         slot.store(found, Ordering::Release);
+        win32_allow_uipi_drag_drop(found);
     }
     found
 }
+
+/// Allows drag-and-drop messages (`WM_DROPFILES`, `WM_COPYDATA`, `WM_COPYGLOBALDATA`) from
+/// Medium-integrity Windows Explorer into our Elevated (Admin) window under Windows UIPI.
+#[cfg(windows)]
+fn win32_allow_uipi_drag_drop(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ChangeWindowMessageFilterEx, MSGFLT_ALLOW, WM_COPYDATA, WM_DROPFILES,
+    };
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+    if hwnd != 0 {
+        unsafe {
+            let h = hwnd as HWND;
+            let _ = ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, std::ptr::null_mut());
+            let _ = ChangeWindowMessageFilterEx(h, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+            let _ = ChangeWindowMessageFilterEx(
+                h,
+                WM_COPYGLOBALDATA,
+                MSGFLT_ALLOW,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_allow_uipi_drag_drop(_hwnd: isize) {}
 
 #[cfg(windows)]
 fn win32_show_and_focus(hwnd: isize) {
