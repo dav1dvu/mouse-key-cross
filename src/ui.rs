@@ -1,9 +1,9 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Rounding, Sense, Stroke, Vec2};
@@ -54,6 +54,8 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
     let exiting = Arc::new(AtomicBool::new(false));
     let visible = Arc::new(AtomicBool::new(!autostart_mode));
     let main_hwnd = Arc::new(AtomicIsize::new(0));
+    let ui_epoch = Instant::now();
+    let pending_repaint_deadline_ms = Arc::new(AtomicU64::new(0));
     let manual_ip_shared = Arc::new(Mutex::new(config.manual_peer_ip.clone()));
 
     let options = eframe::NativeOptions {
@@ -124,7 +126,14 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
                             }
                             TrayCommand::Disconnect => {
                                 let _ = engine_tx.send(EngineCommand::Disconnect);
-                                egui_ctx.request_repaint();
+                                let h = ensure_hwnd(&hwnd_clone);
+                                if visible_clone.load(Ordering::Acquire)
+                                    && h != 0
+                                    && win32_is_window_visible(h)
+                                    && !win32_is_window_minimized(h)
+                                {
+                                    egui_ctx.request_repaint();
+                                }
                             }
                             TrayCommand::Exit => {
                                 exiting_clone.store(true, Ordering::SeqCst);
@@ -143,6 +152,51 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
                     }
                 });
 
+            // Workaround for upstream eframe/winit Windows bug (eframe run.rs `ControlFlow::Poll`):
+            // When a scheduled `request_repaint_after` expires while the window is minimized to Taskbar
+            // or hidden to Tray, eframe sets `ControlFlow::Poll` and calls `RedrawWindow(RDW_INTERNALPAINT)`,
+            // which Windows drops for minimized/hidden windows — leaving Thread #0 spinning at 100% CPU forever.
+            // Posting a single `WM_PAINT` lets winit run `update()`, return `EventResult::Wait`, and sleep at 0% CPU.
+            let guard_exiting = Arc::clone(&exiting);
+            let guard_hwnd = Arc::clone(&main_hwnd);
+            let guard_deadline = Arc::clone(&pending_repaint_deadline_ms);
+            let _ = std::thread::Builder::new()
+                .name("mkc-ui-idle-guard".to_string())
+                .spawn(move || {
+                    let mut inactive_since: Option<Instant> = None;
+                    let mut flushed_short = false;
+                    let mut flushed_long = false;
+                    while !guard_exiting.load(Ordering::Acquire) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        let h = guard_hwnd.load(Ordering::Acquire);
+                        if h == 0 {
+                            continue;
+                        }
+                        let inactive =
+                            win32_is_window_minimized(h) || !win32_is_window_visible(h);
+                        if !inactive {
+                            inactive_since = None;
+                            flushed_short = false;
+                            flushed_long = false;
+                            continue;
+                        }
+                        let started = *inactive_since.get_or_insert_with(Instant::now);
+                        let elapsed = started.elapsed();
+                        let now_ms = ui_epoch.elapsed().as_millis() as u64;
+                        let deadline = guard_deadline.load(Ordering::Acquire);
+
+                        if deadline != 0 && now_ms >= deadline.saturating_add(50) {
+                            win32_post_paint(h);
+                        } else if !flushed_short && elapsed >= Duration::from_millis(250) {
+                            flushed_short = true;
+                            win32_post_paint(h);
+                        } else if !flushed_long && elapsed >= Duration::from_millis(1200) {
+                            flushed_long = true;
+                            win32_post_paint(h);
+                        }
+                    }
+                });
+
             Ok(Box::new(MouseKeyCrossApp::new(
                 config,
                 engine,
@@ -150,6 +204,8 @@ pub fn run_gui(autostart_mode: bool) -> Result<()> {
                 visible,
                 exiting,
                 main_hwnd,
+                ui_epoch,
+                pending_repaint_deadline_ms,
                 manual_ip_shared,
             )))
         }),
@@ -273,6 +329,36 @@ fn win32_is_window_visible(_hwnd: isize) -> bool {
 }
 
 #[cfg(windows)]
+fn win32_is_window_minimized(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    if hwnd != 0 {
+        unsafe { IsIconic(hwnd as HWND) != 0 }
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_is_window_minimized(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn win32_post_paint(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_PAINT};
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_PAINT, 0, 0);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn win32_post_paint(_hwnd: isize) {}
+
+#[cfg(windows)]
 fn win32_close_window(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -375,6 +461,8 @@ struct MouseKeyCrossApp {
     visible: Arc<AtomicBool>,
     exiting: Arc<AtomicBool>,
     main_hwnd: Arc<AtomicIsize>,
+    ui_epoch: Instant,
+    pending_repaint_deadline_ms: Arc<AtomicU64>,
     manual_ip_shared: Arc<Mutex<String>>,
     drag_peer_raw: Option<(f32, f32)>,
     last_tooltip: String,
@@ -389,6 +477,8 @@ impl MouseKeyCrossApp {
         visible: Arc<AtomicBool>,
         exiting: Arc<AtomicBool>,
         main_hwnd: Arc<AtomicIsize>,
+        ui_epoch: Instant,
+        pending_repaint_deadline_ms: Arc<AtomicU64>,
         manual_ip_shared: Arc<Mutex<String>>,
     ) -> Self {
         Self {
@@ -399,6 +489,8 @@ impl MouseKeyCrossApp {
             visible,
             exiting,
             main_hwnd,
+            ui_epoch,
+            pending_repaint_deadline_ms,
             manual_ip_shared,
             drag_peer_raw: None,
             last_tooltip: String::new(),
@@ -475,8 +567,11 @@ impl eframe::App for MouseKeyCrossApp {
 
         self.sync_tray_tooltip(&snap);
 
-        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+            || (hwnd != 0 && win32_is_window_minimized(hwnd));
         if !self.visible.load(Ordering::Acquire) || is_minimized {
+            self.pending_repaint_deadline_ms.store(0, Ordering::Release);
+            ctx.clear_animations();
             // Ensure Windows actually hides the viewport (prevents a stray black OpenGL window on --autostart)
             if !self.visible.load(Ordering::Acquire) && hwnd != 0 && win32_is_window_visible(hwnd) {
                 win32_hide_window(hwnd);
@@ -493,8 +588,12 @@ impl eframe::App for MouseKeyCrossApp {
 
         let fast_refresh = matches!(snap.status, ConnectionStatus::Searching { .. })
             || snap.transfers.iter().any(|t| !t.completed && t.error.is_none());
+        let refresh_ms: u64 = if fast_refresh { 150 } else { 1000 };
+        let deadline_ms = (self.ui_epoch.elapsed().as_millis() as u64).saturating_add(refresh_ms);
+        self.pending_repaint_deadline_ms
+            .store(deadline_ms, Ordering::Release);
         // Repaint at 1 Hz when visible & idle (egui still repaints instantly on user mouse/keyboard interaction).
-        ctx.request_repaint_after(Duration::from_millis(if fast_refresh { 150 } else { 1000 }));
+        ctx.request_repaint_after(Duration::from_millis(refresh_ms));
 
         // Global keyboard navigation (when not typing in a text input)
         if !ctx.wants_keyboard_input() {
