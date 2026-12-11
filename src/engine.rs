@@ -359,17 +359,72 @@ fn build_device_filter(
 }
 
 /// Dedicated blocking hot-path TX thread: wakes in <0.05ms on mouse/keyboard hook events,
-/// uses 0.00% CPU when idle, and never contends with UI/control state locks.
+/// uses 0.00% CPU when idle, and coalesces high-Hz (1000+ Hz) mouse bursts into ≤333 Hz UDP packets
+/// with 0ms delay on first motion and 0ms delay on clicks/keys.
 fn run_hook_tx_loop(
     hook_rx: Receiver<PeerHookEvent>,
     data_sock: UdpSocket,
     hooks: PeerHookHandle,
     hot: Arc<HotPathShared>,
 ) {
+    const MOUSE_COALESCE_INTERVAL: Duration = Duration::from_millis(3);
+
     let mut mouse_seq: u32 = 0;
     let mut seen_epoch = hot.session_epoch.load(Ordering::Acquire);
+    let mut last_move_sent = Instant::now() - MOUSE_COALESCE_INTERVAL;
+    let mut pending_move_flush = false;
 
-    while let Ok(ev) = hook_rx.recv() {
+    let flush_mouse = |hooks: &PeerHookHandle,
+                       sock: &UdpSocket,
+                       peer: SocketAddr,
+                       mouse_seq: &mut u32,
+                       last_move_sent: &mut Instant| {
+        let (dx, dy) = hooks.take_pending_mouse_move();
+        if dx != 0 || dy != 0 {
+            *mouse_seq = mouse_seq.wrapping_add(1).max(1);
+            let bytes = Packet::MouseMove {
+                seq: *mouse_seq,
+                dx,
+                dy,
+            }
+            .encode();
+            let _ = sock.send_to(&bytes, peer);
+            *last_move_sent = Instant::now();
+        }
+    };
+
+    loop {
+        let next_ev = if pending_move_flush {
+            let remaining = MOUSE_COALESCE_INTERVAL.saturating_sub(last_move_sent.elapsed());
+            if remaining.is_zero() {
+                pending_move_flush = false;
+                if let Some(peer) = unpack_peer(hot.peer_endpoint.load(Ordering::Acquire)) {
+                    flush_mouse(&hooks, &data_sock, peer, &mut mouse_seq, &mut last_move_sent);
+                } else {
+                    let _ = hooks.take_pending_mouse_move();
+                }
+                continue;
+            }
+            match hook_rx.recv_timeout(remaining) {
+                Ok(ev) => ev,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    pending_move_flush = false;
+                    if let Some(peer) = unpack_peer(hot.peer_endpoint.load(Ordering::Acquire)) {
+                        flush_mouse(&hooks, &data_sock, peer, &mut mouse_seq, &mut last_move_sent);
+                    } else {
+                        let _ = hooks.take_pending_mouse_move();
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match hook_rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            }
+        };
+
         if hot.shutdown.load(Ordering::Acquire) {
             break;
         }
@@ -377,19 +432,22 @@ fn run_hook_tx_loop(
         if cur_epoch != seen_epoch {
             seen_epoch = cur_epoch;
             mouse_seq = 0;
+            pending_move_flush = false;
         }
 
         let Some(peer) = unpack_peer(hot.peer_endpoint.load(Ordering::Acquire)) else {
             hooks.set_remote_active(false);
+            pending_move_flush = false;
             continue;
         };
 
-        match ev {
+        match next_ev {
             PeerHookEvent::EnterRemote {
                 edge, pos_ratio, ..
             } => {
                 hot.last_exit_edge.store(edge as u8, Ordering::Release);
                 mouse_seq = 0;
+                pending_move_flush = false;
                 if let Ok(mut rel) = hot.reliable.lock() {
                     let id = rel.alloc_id();
                     let bytes = Packet::EnterScreen {
@@ -403,6 +461,8 @@ fn run_hook_tx_loop(
                 }
             }
             PeerHookEvent::EmergencyReturn => {
+                pending_move_flush = false;
+                let _ = hooks.take_pending_mouse_move();
                 if let Ok(mut rel) = hot.reliable.lock() {
                     let id = rel.alloc_id();
                     let bytes = Packet::ReleaseAll { id }.encode();
@@ -413,17 +473,18 @@ fn run_hook_tx_loop(
                 }
                 hooks.set_remote_active(false);
             }
-            PeerHookEvent::MouseMove { dx, dy } => {
-                mouse_seq = mouse_seq.wrapping_add(1).max(1);
-                let bytes = Packet::MouseMove {
-                    seq: mouse_seq,
-                    dx,
-                    dy,
+            PeerHookEvent::MouseMovePending => {
+                if last_move_sent.elapsed() >= MOUSE_COALESCE_INTERVAL {
+                    pending_move_flush = false;
+                    flush_mouse(&hooks, &data_sock, peer, &mut mouse_seq, &mut last_move_sent);
+                } else {
+                    pending_move_flush = true;
                 }
-                .encode();
-                let _ = data_sock.send_to(&bytes, peer);
             }
             PeerHookEvent::MouseButton { button, down } => {
+                // Flush any pending cursor delta BEFORE click so click lands on exact pixel with 0ms delay.
+                pending_move_flush = false;
+                flush_mouse(&hooks, &data_sock, peer, &mut mouse_seq, &mut last_move_sent);
                 if let Ok(mut rel) = hot.reliable.lock() {
                     let id = rel.alloc_id();
                     let bytes = Packet::MouseButton { id, button, down }.encode();
@@ -432,6 +493,8 @@ fn run_hook_tx_loop(
                 }
             }
             PeerHookEvent::MouseWheel { delta, horizontal } => {
+                pending_move_flush = false;
+                flush_mouse(&hooks, &data_sock, peer, &mut mouse_seq, &mut last_move_sent);
                 if let Ok(mut rel) = hot.reliable.lock() {
                     let id = rel.alloc_id();
                     let bytes = Packet::MouseWheel {
@@ -665,7 +728,10 @@ fn run_udp_rx_loop(data_sock: UdpSocket, hooks: PeerHookHandle, hot: Arc<HotPath
                     }
                 }
             }
-            Err(_) => {}
+            Err(_) => {
+                // Prevent a broken socket error from spinning at 100% CPU.
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 
